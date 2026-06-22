@@ -1,0 +1,16 @@
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/
+*.o
+*.o.d
+*.elf
+*.map
+*.bin
+*.hex
+.sconsign.dblite
+cache/
+dist/
+node_modules/
+__pycache__/
+*.pyc
