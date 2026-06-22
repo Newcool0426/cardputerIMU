@@ -1,9 +1,15 @@
 #include "Recorder.h"
+#include <SPI.h>
+#include <M5Cardputer.h>
 
 Recorder::Recorder() {}
 
 bool Recorder::begin(int csPin) {
-    if (!SD.begin(csPin)) return false;
+    SPI.begin(M5.getPin(m5::sd_spi_sclk),
+              M5.getPin(m5::sd_spi_miso),
+              M5.getPin(m5::sd_spi_mosi),
+              csPin);
+    if (!SD.begin(csPin, SPI, 25000000)) return false;
     return true;
 }
 

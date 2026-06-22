@@ -7,7 +7,7 @@ public:
     static void begin();
     static void clear();
 
-    static void drawIdle(bool recordingAvailable, int fileCount, float batteryV);
+    static void drawIdle(bool imuOk, bool sdOk, int fileCount, float batteryV);
     static void drawRecording(const float* xs, const float* ys, const float* zs, int count,
                               int currentIdx, float yaw, float pitch,
                               const float range[6], int totalSamples, const char* status);

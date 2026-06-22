@@ -156,7 +156,7 @@ void loop() {
             lastIdleRefresh = millis();
             float bat = M5.Power.getBatteryVoltage();
             if (!M5.Power.isCharging() && bat > 4.2f) bat = 4.2f;
-            Display::drawIdle(imuReady && sdReady, gFileCount, bat);
+            Display::drawIdle(imuReady, sdReady, gFileCount, bat);
         }
         break;
     }

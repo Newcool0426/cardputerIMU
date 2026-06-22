@@ -87,18 +87,20 @@ void Display::clear() {
     M5Cardputer.Display.fillScreen(TFT_BLACK);
 }
 
-void Display::drawIdle(bool recordingAvailable, int fileCount, float batteryV) {
+void Display::drawIdle(bool imuOk, bool sdOk, int fileCount, float batteryV) {
     M5Cardputer.Display.fillScreen(TFT_BLACK);
     M5Cardputer.Display.setCursor(4, 10);
     M5Cardputer.Display.setTextColor(TFT_CYAN);
     M5Cardputer.Display.printf("Cardputer IMU Tracker");
 
     M5Cardputer.Display.setCursor(4, 28);
-    M5Cardputer.Display.setTextColor(TFT_WHITE);
-    M5Cardputer.Display.printf("IMU: %s", recordingAvailable ? "OK" : "N/A");
+    M5Cardputer.Display.setTextColor(imuOk ? TFT_GREEN : TFT_RED);
+    M5Cardputer.Display.printf("IMU: %s", imuOk ? "OK" : "N/A");
     M5Cardputer.Display.setCursor(4, 40);
-    M5Cardputer.Display.printf("SD:  %s (%d files)", recordingAvailable ? "OK" : "N/A", fileCount);
+    M5Cardputer.Display.setTextColor(sdOk ? TFT_GREEN : TFT_RED);
+    M5Cardputer.Display.printf("SD:  %s (%d files)", sdOk ? "OK" : "N/A", fileCount);
     M5Cardputer.Display.setCursor(4, 52);
+    M5Cardputer.Display.setTextColor(TFT_YELLOW);
     M5Cardputer.Display.printf("Bat: %.2fV", batteryV);
 
     M5Cardputer.Display.setCursor(4, 72);
