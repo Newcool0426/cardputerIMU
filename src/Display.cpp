@@ -122,47 +122,45 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
 
     d.fillRect(0, VIEW_TOP, SCREEN_W, VIEW_BOT - VIEW_TOP, TFT_BLACK);
 
-    if (count < 2) {
+    if (count >= 2) {
+        float scale, ox, oy;
+        fitScale(xs, ys, zs, count, yaw, pitch, scale, ox, oy);
+
+        float minZ = range[4], maxZ = range[5];
+        if (minZ >= maxZ) { minZ = maxZ - 0.01f; }
+
+        int endIdx = (currentIdx > 0 && currentIdx <= count) ? currentIdx : count;
+        int totalSegments = endIdx - 1;
+        int step = (totalSegments > MAX_DRAW_LINES) ? (totalSegments / MAX_DRAW_LINES) : 1;
+
+        for (int i = step; i < endIdx; i += step) {
+            int prev = i - step;
+            float s1x, s1y, s2x, s2y;
+            project(xs[prev], ys[prev], zs[prev], yaw, pitch, s1x, s1y);
+            project(xs[i], ys[i], zs[i], yaw, pitch, s2x, s2y);
+            int x1 = (int)(s1x * scale + ox);
+            int y1 = (int)(s1y * scale + oy);
+            int x2 = (int)(s2x * scale + ox);
+            int y2 = (int)(s2y * scale + oy);
+            float t = (zs[i] - minZ) / (maxZ - minZ);
+            d.drawLine(x1, y1, x2, y2, heatColor(t));
+        }
+
+        if (currentIdx > 0 && currentIdx <= count) {
+            float sx, sy;
+            project(xs[currentIdx-1], ys[currentIdx-1], zs[currentIdx-1], yaw, pitch, sx, sy);
+            int px = (int)(sx * scale + ox);
+            int py = (int)(sy * scale + oy);
+            d.fillCircle(px, py, 3, TFT_WHITE);
+        }
+
+        drawAxis(yaw, pitch, ox, oy, scale);
+    } else {
         d.setCursor(4, VIEW_CY - 4);
         d.setTextColor(TFT_DARKGREY);
         d.printf("No data");
-        goto drawStatus;
     }
 
-    float scale, ox, oy;
-    fitScale(xs, ys, zs, count, yaw, pitch, scale, ox, oy);
-
-    float minZ = range[4], maxZ = range[5];
-    if (minZ >= maxZ) { minZ = maxZ - 0.01f; }
-
-    int endIdx = (currentIdx > 0 && currentIdx <= count) ? currentIdx : count;
-    int totalSegments = endIdx - 1;
-    int step = (totalSegments > MAX_DRAW_LINES) ? (totalSegments / MAX_DRAW_LINES) : 1;
-
-    for (int i = step; i < endIdx; i += step) {
-        int prev = i - step;
-        float s1x, s1y, s2x, s2y;
-        project(xs[prev], ys[prev], zs[prev], yaw, pitch, s1x, s1y);
-        project(xs[i], ys[i], zs[i], yaw, pitch, s2x, s2y);
-        int x1 = (int)(s1x * scale + ox);
-        int y1 = (int)(s1y * scale + oy);
-        int x2 = (int)(s2x * scale + ox);
-        int y2 = (int)(s2y * scale + oy);
-        float t = (zs[i] - minZ) / (maxZ - minZ);
-        d.drawLine(x1, y1, x2, y2, heatColor(t));
-    }
-
-    if (currentIdx > 0 && currentIdx <= count) {
-        float sx, sy;
-        project(xs[currentIdx-1], ys[currentIdx-1], zs[currentIdx-1], yaw, pitch, sx, sy);
-        int px = (int)(sx * scale + ox);
-        int py = (int)(sy * scale + oy);
-        d.fillCircle(px, py, 3, TFT_WHITE);
-    }
-
-    drawAxis(yaw, pitch, ox, oy, scale);
-
-drawStatus:
     d.fillRect(0, STATUS_Y, SCREEN_W, SCREEN_H - STATUS_Y, TFT_BLACK);
     d.setCursor(4, STATUS_Y + 2);
     d.setTextColor(TFT_CYAN);
