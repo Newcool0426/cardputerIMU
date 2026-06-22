@@ -9,7 +9,6 @@ static constexpr int VIEW_BOT = 106;
 static constexpr int VIEW_CX = 120;
 static constexpr int VIEW_CY = (VIEW_TOP + VIEW_BOT) / 2;
 static constexpr int STATUS_Y = 106;
-static constexpr int AXIS_SIZE = 14;
 static constexpr int MAX_DRAW_LINES = 500;
 
 static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
@@ -63,19 +62,146 @@ static void fitScale(const float* xs, const float* ys, const float* zs, int coun
     oy = VIEW_CY + (mnY + mxY) * 0.5f * scale;
 }
 
-static void drawAxis(float yaw, float pitch, float ox, float oy, float scale) {
-    float pts[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
-    uint16_t cols[3] = {TFT_RED, TFT_GREEN, TFT_BLUE};
-    int x0 = SCREEN_W - 20, y0 = VIEW_BOT - 4;
-    for (int a = 0; a < 3; a++) {
-        float sx, sy;
-        project(pts[a][0] * AXIS_SIZE, pts[a][1] * AXIS_SIZE, pts[a][2] * AXIS_SIZE,
-                yaw, pitch, sx, sy);
-        int ex = x0 + (int)(sx * 0.4f);
-        int ey = y0 + (int)(sy * 0.4f);
-        M5Cardputer.Display.drawLine(x0, y0, ex, ey, cols[a]);
+static void drawAxisFrame(float yaw, float pitch, float scale, float ox, float oy,
+                          const float range[6]) {
+    auto& d = M5Cardputer.Display;
+
+    float mnX = range[0], mxX = range[1];
+    float mnY = range[2], mxY = range[3];
+    float mnZ = range[4], mxZ = range[5];
+
+    float rX = mxX - mnX; if (rX < 0.001f) rX = 0.001f;
+    float rY = mxY - mnY; if (rY < 0.001f) rY = 0.001f;
+    float rZ = mxZ - mnZ; if (rZ < 0.001f) rZ = 0.001f;
+    if (scale < 0.5f) return;
+
+    auto axProj = [&](float x, float y, float z, int& sx, int& sy) {
+        float px, py;
+        project(x, y, z, yaw, pitch, px, py);
+        sx = (int)(px * scale + ox);
+        sy = (int)(py * scale + oy);
+    };
+
+    int oX, oY, xX, xY, yX, yY, zX, zY;
+    axProj(mnX, mnY, mnZ, oX, oY);
+    axProj(mxX, mnY, mnZ, xX, xY);
+    axProj(mnX, mxY, mnZ, yX, yY);
+    axProj(mnX, mnY, mxZ, zX, zY);
+
+    float aXx = (float)(xX - oX), aXy = (float)(xY - oY);
+    float aYx = (float)(yX - oX), aYy = (float)(yY - oY);
+    float aZx = (float)(zX - oX), aZy = (float)(zY - oY);
+
+    float lX = aXx*aXx + aXy*aXy;
+    float lY = aYx*aYx + aYy*aYy;
+    float lZ = aZx*aZx + aZy*aZy;
+    if (lX < 9.0f && lY < 9.0f && lZ < 9.0f) return;
+
+    auto niceStep = [](float range) -> float {
+        if (range < 0.001f) return 0.0f;
+        float mag = powf(10.0f, floorf(log10f(range)));
+        float res = range / mag;
+        if (res < 1.5f) return 0.2f * mag;
+        if (res < 3.5f) return 0.5f * mag;
+        if (res < 7.5f) return 1.0f * mag;
+        return 2.0f * mag;
+    };
+
+    float sX = niceStep(rX);
+    float sY = niceStep(rY);
+    float sZ = niceStep(rZ);
+
+    uint16_t gridCol = rgb565(50, 50, 50);
+    if (sX > 0.0f && sY > 0.0f) {
+        int g1x, g1y, g2x, g2y;
+        for (float v = sX; v < rX - sX * 0.4f; v += sX) {
+            axProj(mnX + v, mnY, mnZ, g1x, g1y);
+            axProj(mnX + v, mxY, mnZ, g2x, g2y);
+            d.drawLine(g1x, g1y, g2x, g2y, gridCol);
+        }
+        for (float v = sY; v < rY - sY * 0.4f; v += sY) {
+            axProj(mnX, mnY + v, mnZ, g1x, g1y);
+            axProj(mxX, mnY + v, mnZ, g2x, g2y);
+            d.drawLine(g1x, g1y, g2x, g2y, gridCol);
+        }
     }
-    M5Cardputer.Display.drawPixel(x0, y0, TFT_WHITE);
+
+    auto perp = [](float dx, float dy, float& nx, float& ny) {
+        float len = sqrtf(dx*dx + dy*dy);
+        if (len < 0.5f) { nx = 0.0f; ny = -1.0f; return; }
+        nx = -dy / len;
+        ny = dx / len;
+    };
+
+    float pXx, pXy, pYx, pYy, pZx, pZy;
+    perp(aXx, aXy, pXx, pXy);
+    perp(aYx, aYy, pYx, pYy);
+    perp(aZx, aZy, pZx, pZy);
+
+    d.drawLine(oX, oY, xX, xY, TFT_RED);
+    d.drawLine(oX, oY, yX, yY, TFT_GREEN);
+    d.drawLine(oX, oY, zX, zY, TFT_BLUE);
+
+    uint16_t labCol = rgb565(180, 180, 180);
+    const int tw = 3;
+
+    if (sX > 0.0f) {
+        for (float v = mnX + sX; v < mxX - sX * 0.4f; v += sX) {
+            int tx, ty;
+            axProj(v, mnY, mnZ, tx, ty);
+            d.drawLine(tx - (int)(pXx * tw), ty - (int)(pXy * tw),
+                       tx + (int)(pXx * tw), ty + (int)(pXy * tw), TFT_RED);
+            int lx = tx + (int)(pXx * (tw + 2));
+            int ly = ty + (int)(pXy * (tw + 2)) - 4;
+            if (lx >= 0 && lx < SCREEN_W - 30 && ly >= VIEW_TOP && ly < STATUS_Y - 8) {
+                d.setTextColor(labCol, TFT_BLACK);
+                d.setCursor(lx, ly);
+                d.printf("%.1f", v);
+            }
+        }
+    }
+
+    if (sY > 0.0f) {
+        for (float v = mnY + sY; v < mxY - sY * 0.4f; v += sY) {
+            int tx, ty;
+            axProj(mnX, v, mnZ, tx, ty);
+            d.drawLine(tx - (int)(pYx * tw), ty - (int)(pYy * tw),
+                       tx + (int)(pYx * tw), ty + (int)(pYy * tw), TFT_GREEN);
+            int lx = tx + (int)(pYx * (tw + 2));
+            int ly = ty + (int)(pYy * (tw + 2)) - 4;
+            if (lx >= 0 && lx < SCREEN_W - 30 && ly >= VIEW_TOP && ly < STATUS_Y - 8) {
+                d.setTextColor(labCol, TFT_BLACK);
+                d.setCursor(lx, ly);
+                d.printf("%.1f", v);
+            }
+        }
+    }
+
+    if (sZ > 0.0f) {
+        for (float v = mnZ + sZ; v < mxZ - sZ * 0.4f; v += sZ) {
+            int tx, ty;
+            axProj(mnX, mnY, v, tx, ty);
+            d.drawLine(tx - (int)(pZx * tw), ty - (int)(pZy * tw),
+                       tx + (int)(pZx * tw), ty + (int)(pZy * tw), TFT_BLUE);
+            int lx = tx + (int)(pZx * (tw + 2));
+            int ly = ty + (int)(pZy * (tw + 2)) - 4;
+            if (lx >= 0 && lx < SCREEN_W - 30 && ly >= VIEW_TOP && ly < STATUS_Y - 8) {
+                d.setTextColor(labCol, TFT_BLACK);
+                d.setCursor(lx, ly);
+                d.printf("%.1f", v);
+            }
+        }
+    }
+
+    d.setTextColor(TFT_RED, TFT_BLACK);
+    d.setCursor(xX + 3, xY - 5);
+    d.print("X");
+    d.setTextColor(TFT_GREEN, TFT_BLACK);
+    d.setCursor(yX + 3, yY - 5);
+    d.print("Y");
+    d.setTextColor(TFT_BLUE, TFT_BLACK);
+    d.setCursor(zX + 3, zY - 5);
+    d.print("Z");
 }
 
 void Display::begin() {
@@ -126,6 +252,8 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
         float scale, ox, oy;
         fitScale(xs, ys, zs, count, yaw, pitch, scale, ox, oy);
 
+        drawAxisFrame(yaw, pitch, scale, ox, oy, range);
+
         float minZ = range[4], maxZ = range[5];
         if (minZ >= maxZ) { minZ = maxZ - 0.01f; }
 
@@ -153,8 +281,6 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
             int py = (int)(sy * scale + oy);
             d.fillCircle(px, py, 3, TFT_WHITE);
         }
-
-        drawAxis(yaw, pitch, ox, oy, scale);
     } else {
         d.setCursor(4, VIEW_CY - 4);
         d.setTextColor(TFT_DARKGREY);
