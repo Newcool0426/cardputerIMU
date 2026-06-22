@@ -5,11 +5,12 @@
 static constexpr int SCREEN_W = 240;
 static constexpr int SCREEN_H = 135;
 static constexpr int VIEW_TOP = 4;
-static constexpr int VIEW_BOT = 116;
+static constexpr int VIEW_BOT = 106;
 static constexpr int VIEW_CX = 120;
 static constexpr int VIEW_CY = (VIEW_TOP + VIEW_BOT) / 2;
-static constexpr int STATUS_Y = 120;
-static constexpr int AXIS_SIZE = 16;
+static constexpr int STATUS_Y = 106;
+static constexpr int AXIS_SIZE = 14;
+static constexpr int MAX_DRAW_LINES = 500;
 
 static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
@@ -117,21 +118,15 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
                              int currentIdx, float yaw, float pitch, const float range[6],
                              const char* line1, const char* line2) {
     auto& d = M5Cardputer.Display;
+    d.startWrite();
+
     d.fillRect(0, VIEW_TOP, SCREEN_W, VIEW_BOT - VIEW_TOP, TFT_BLACK);
 
     if (count < 2) {
         d.setCursor(4, VIEW_CY - 4);
         d.setTextColor(TFT_DARKGREY);
         d.printf("No data");
-        d.fillRect(0, STATUS_Y, SCREEN_W, SCREEN_H - STATUS_Y, TFT_BLACK);
-        d.setCursor(4, STATUS_Y + 2);
-        d.setTextColor(TFT_CYAN);
-        d.printf("%s", line1);
-        if (line2) {
-            d.setCursor(120, STATUS_Y + 2);
-            d.printf("%s", line2);
-        }
-        return;
+        goto drawStatus;
     }
 
     float scale, ox, oy;
@@ -141,9 +136,13 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
     if (minZ >= maxZ) { minZ = maxZ - 0.01f; }
 
     int endIdx = (currentIdx > 0 && currentIdx <= count) ? currentIdx : count;
-    for (int i = 1; i < endIdx; i++) {
+    int totalSegments = endIdx - 1;
+    int step = (totalSegments > MAX_DRAW_LINES) ? (totalSegments / MAX_DRAW_LINES) : 1;
+
+    for (int i = step; i < endIdx; i += step) {
+        int prev = i - step;
         float s1x, s1y, s2x, s2y;
-        project(xs[i-1], ys[i-1], zs[i-1], yaw, pitch, s1x, s1y);
+        project(xs[prev], ys[prev], zs[prev], yaw, pitch, s1x, s1y);
         project(xs[i], ys[i], zs[i], yaw, pitch, s2x, s2y);
         int x1 = (int)(s1x * scale + ox);
         int y1 = (int)(s1y * scale + oy);
@@ -155,8 +154,6 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
 
     if (currentIdx > 0 && currentIdx <= count) {
         float sx, sy;
-        float minZ2 = range[4], maxZ2 = range[5];
-        if (minZ2 >= maxZ2) { minZ2 = maxZ2 - 0.01f; }
         project(xs[currentIdx-1], ys[currentIdx-1], zs[currentIdx-1], yaw, pitch, sx, sy);
         int px = (int)(sx * scale + ox);
         int py = (int)(sy * scale + oy);
@@ -165,6 +162,7 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
 
     drawAxis(yaw, pitch, ox, oy, scale);
 
+drawStatus:
     d.fillRect(0, STATUS_Y, SCREEN_W, SCREEN_H - STATUS_Y, TFT_BLACK);
     d.setCursor(4, STATUS_Y + 2);
     d.setTextColor(TFT_CYAN);
@@ -173,6 +171,14 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
         d.setCursor(120, STATUS_Y + 2);
         d.printf("%s", line2);
     }
+    if (currentIdx > 0) {
+        d.setCursor(4, STATUS_Y + 11);
+        d.setTextColor(TFT_YELLOW);
+        d.printf("X:%.2f Y:%.2f Z:%.2f",
+                 xs[currentIdx-1], ys[currentIdx-1], zs[currentIdx-1]);
+    }
+
+    d.endWrite();
 }
 
 void Display::drawRecording(const float* xs, const float* ys, const float* zs, int count,

@@ -84,6 +84,39 @@ static void stopRecording() {
     enterIdle();
 }
 
+static void selectAndPlay(int fileIndex) {
+    char list[Recorder::MAX_FILES][64];
+    int n = recorder.getFileList(".bin", list);
+    if (fileIndex >= 0 && fileIndex < n) {
+        Display::clear();
+        if (recorder.openPlayback(list[fileIndex])) {
+            recorder.seekPlaybackToStart();
+            float mnX=1e10f, mxX=-1e10f;
+            float mnY=1e10f, mxY=-1e10f;
+            float mnZ=1e10f, mxZ=-1e10f;
+            uint32_t readCount = 0;
+            Recorder::Sample ps;
+            while (recorder.readNextSample(ps)) {
+                if (ps.px < mnX) mnX = ps.px;
+                if (ps.px > mxX) mxX = ps.px;
+                if (ps.py < mnY) mnY = ps.py;
+                if (ps.py > mxY) mxY = ps.py;
+                if (ps.pz < mnZ) mnZ = ps.pz;
+                if (ps.pz > mxZ) mxZ = ps.pz;
+                readCount++;
+            }
+            gPbTotal = (int)readCount;
+            gRange[0] = mnX; gRange[1] = mxX;
+            gRange[2] = mnY; gRange[3] = mxY;
+            gRange[4] = mnZ; gRange[5] = mxZ;
+            recorder.seekPlaybackToStart();
+            gPbPlayed = 0;
+            gDispCount = 0;
+            state = PLAYBACK;
+        }
+    }
+}
+
 void setup() {
     auto cfg = M5.config();
     cfg.internal_imu = true;
@@ -224,36 +257,7 @@ void loop() {
             auto ks = M5Cardputer.Keyboard.keysState();
 
             if (ks.del || ks.enter) {
-                char list[Recorder::MAX_FILES][64];
-                int n = recorder.getFileList(".bin", list);
-                if (gPlayFileIndex >= 0 && gPlayFileIndex < n) {
-                    Display::clear();
-                    if (recorder.openPlayback(list[gPlayFileIndex])) {
-                        recorder.seekPlaybackToStart();
-                        float mnX=1e10f, mxX=-1e10f;
-                        float mnY=1e10f, mxY=-1e10f;
-                        float mnZ=1e10f, mxZ=-1e10f;
-                        uint32_t readCount = 0;
-                        Recorder::Sample ps;
-                        while (recorder.readNextSample(ps)) {
-                            if (ps.px < mnX) mnX = ps.px;
-                            if (ps.px > mxX) mxX = ps.px;
-                            if (ps.py < mnY) mnY = ps.py;
-                            if (ps.py > mxY) mxY = ps.py;
-                            if (ps.pz < mnZ) mnZ = ps.pz;
-                            if (ps.pz > mxZ) mxZ = ps.pz;
-                            readCount++;
-                        }
-                        gPbTotal = (int)readCount;
-                        gRange[0] = mnX; gRange[1] = mxX;
-                        gRange[2] = mnY; gRange[3] = mxY;
-                        gRange[4] = mnZ; gRange[5] = mxZ;
-                        recorder.seekPlaybackToStart();
-                        gPbPlayed = 0;
-                        gDispCount = 0;
-                        state = PLAYBACK;
-                    }
-                }
+                selectAndPlay(gPlayFileIndex);
                 break;
             }
 
@@ -265,6 +269,8 @@ void loop() {
                 } else if (c >= '1' && c <= '9') {
                     int idx = c - '1';
                     if (idx < gFileCount) gPlayFileIndex = idx;
+                } else if (c == '\r' || c == '\n') {
+                    selectAndPlay(gPlayFileIndex);
                 }
             }
         }
