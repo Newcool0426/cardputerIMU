@@ -1,30 +1,33 @@
 #include "Tracker.h"
+#include <M5Cardputer.h>
 
 Tracker::Tracker() {}
 
-void Tracker::begin() {
-    reset();
-}
+void Tracker::begin() { reset(); }
 
 void Tracker::reset() {
     madgwick = MadgwickFilter{};
     position = {0, 0, 0};
     velocity = {0, 0, 0};
     historyCount = 0;
+    totalSamples = 0;
     minBound = {0, 0, 0};
     maxBound = {0, 0, 0};
-    velLpf[0] = velLpf[1] = velLpf[2] = 0;
+    stationary = false;
+    stationaryFrames = 0;
+    for (int i = 0; i < 3; i++) {
+        accelLpf[i] = 0;
+    }
 }
 
 void Tracker::setGyroBias(float bx, float by, float bz) {
-    gyroBias[0] = bx;
-    gyroBias[1] = by;
-    gyroBias[2] = bz;
+    gyroBias[0] = bx; gyroBias[1] = by; gyroBias[2] = bz;
 }
 
+void Tracker::setBeta(float b) { madgwick.beta = b; }
+
 void Tracker::MadgwickFilter::update(float gx, float gy, float gz,
-                                       float ax, float ay, float az,
-                                       float dt) {
+                                       float ax, float ay, float az, float dt) {
     float norm = sqrtf(ax*ax + ay*ay + az*az);
     if (norm < 0.001f) return;
     float invNorm = 1.0f / norm;
@@ -70,12 +73,28 @@ void Tracker::MadgwickFilter::update(float gx, float gy, float gz,
     }
 }
 
+bool Tracker::isStationary() const { return stationary; }
+
 void Tracker::update(float ax, float ay, float az,
-                      float gx, float gy, float gz,
-                      float dt) {
+                      float gx, float gy, float gz, float dt) {
     gx -= gyroBias[0];
     gy -= gyroBias[1];
     gz -= gyroBias[2];
+
+    float accelNorm = sqrtf(ax*ax + ay*ay + az*az);
+    float gyroNorm = sqrtf(gx*gx + gy*gy + gz*gz);
+
+    bool still = (fabsf(accelNorm - 1.0f) < 0.15f) && (gyroNorm < 5.0f);
+    if (still) {
+        stationaryFrames++;
+        if (stationaryFrames > 10) {
+            stationary = true;
+            velocity = {0, 0, 0};
+        }
+    } else {
+        stationaryFrames = 0;
+        stationary = false;
+    }
 
     float gxRad = gx * 0.017453293f;
     float gyRad = gy * 0.017453293f;
@@ -104,27 +123,27 @@ void Tracker::update(float ax, float ay, float az,
     azWorld *= G;
     azWorld -= G;
 
-    float invHPF = 1.0f - hpfAlpha;
-    velLpf[0] += hpfAlpha * (velocity.x - velLpf[0]);
-    velLpf[1] += hpfAlpha * (velocity.y - velLpf[1]);
-    velLpf[2] += hpfAlpha * (velocity.z - velLpf[2]);
+    for (int i = 0; i < 3; i++) {
+        float* w = (i == 0) ? &axWorld : (i == 1) ? &ayWorld : &azWorld;
+        accelLpf[i] += accelHpfAlpha * (*w - accelLpf[i]);
+        *w -= accelLpf[i];
+    }
 
-    velocity.x += axWorld * dt;
-    velocity.y += ayWorld * dt;
-    velocity.z += azWorld * dt;
+    if (!stationary) {
+        velocity.x += axWorld * dt;
+        velocity.y += ayWorld * dt;
+        velocity.z += azWorld * dt;
+    }
 
-    float vxHpf = velocity.x - velLpf[0];
-    float vyHpf = velocity.y - velLpf[1];
-    float vzHpf = velocity.z - velLpf[2];
-
-    position.x += vxHpf * dt;
-    position.y += vyHpf * dt;
-    position.z += vzHpf * dt;
+    position.x += velocity.x * dt;
+    position.y += velocity.y * dt;
+    position.z += velocity.z * dt;
 
     if (historyCount < MAX_HISTORY) {
         history[historyCount] = position;
         historyCount++;
     }
+    totalSamples++;
 
     if (position.x < minBound.x) minBound.x = position.x;
     if (position.y < minBound.y) minBound.y = position.y;

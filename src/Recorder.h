@@ -1,61 +1,56 @@
 #pragma once
 
 #include <cstdint>
+#include <FS.h>
 #include <SD.h>
 
 class Recorder {
 public:
+    static constexpr int MAX_FILES = 32;
+
     struct Sample {
-        uint32_t timestamp;
         float ax, ay, az;
         float gx, gy, gz;
+        float q0, q1, q2, q3;
         float px, py, pz;
     };
 
-    struct FileEntry {
-        char name[32];
-        uint32_t size;
-    };
-
-    bool begin(int csPin);
-    bool isReady() const;
+    Recorder();
+    bool begin(int csPin = SS);
+    void end();
 
     bool startRecording();
-    bool addSample(uint32_t t_ms, float ax, float ay, float az,
-                   float gx, float gy, float gz,
-                   float px, float py, float pz);
+    bool writeSample(const Sample& s);
     void stopRecording();
     bool isRecording() const;
-    uint32_t getRecordedCount() const;
 
-    int listFiles(FileEntry* files, int maxFiles);
     bool openPlayback(const char* filename);
     bool readNextSample(Sample& s);
     void closePlayback();
-    uint32_t getPlaybackCount() const;
+    bool seekPlaybackToStart();
     uint32_t getPlaybackTotal() const;
 
+    int getFileList(const char* ext, char list[MAX_FILES][64]);
+
 private:
-    static constexpr uint32_t MAGIC = 0x544D5549;
-    static constexpr uint16_t VERSION = 1;
-    static constexpr uint16_t SAMPLE_RATE = 50;
-
-    File recFile;
-    File pbFile;
-    uint32_t sampleCount = 0;
-    uint32_t pbTotalSamples = 0;
-    uint32_t pbReadSamples = 0;
-    int nextFileIndex = 1;
-    bool sdReady = false;
-    bool recording = false;
-
     struct Header {
         uint32_t magic;
-        uint16_t version;
-        uint16_t sampleRate;
+        uint8_t version;
+        uint32_t sampleRate;
         uint32_t sampleCount;
         uint32_t reserved;
     };
 
-    void findNextIndex();
+    bool writeHeader(File& f, uint32_t count);
+    bool readHeader(File& f, Header& h);
+
+    File recFile;
+    File pbFile;
+    Header pbHeader;
+    uint32_t pbSamplesRead = 0;
+
+    static constexpr uint32_t MAGIC = 0x54494D55;
+    static constexpr uint8_t VERSION = 0x01;
+    static constexpr uint32_t HEADER_SIZE = 16;
+    static constexpr uint32_t SAMPLE_SIZE = 40;
 };

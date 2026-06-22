@@ -1,222 +1,222 @@
 #include "Display.h"
 #include <M5Cardputer.h>
+#include <cmath>
 
-static constexpr int VIEW_W = 240;
-static constexpr int VIEW_H = 135;
-static constexpr int STATUS_H = 22;
-static constexpr int VIEW_BOT = VIEW_H - STATUS_H;
-static constexpr int VIEW_AREA_H = VIEW_BOT;
-static constexpr int ZBAR_W = 28;
-static constexpr int XY_W = VIEW_W - ZBAR_W - 4;
+static constexpr int SCREEN_W = 240;
+static constexpr int SCREEN_H = 135;
+static constexpr int VIEW_TOP = 4;
+static constexpr int VIEW_BOT = 116;
+static constexpr int VIEW_CX = 120;
+static constexpr int VIEW_CY = (VIEW_TOP + VIEW_BOT) / 2;
+static constexpr int STATUS_Y = 120;
+static constexpr int AXIS_SIZE = 16;
+
+static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+}
+
+static uint16_t heatColor(float t) {
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    if (t < 0.5f) {
+        uint8_t g = 128 + (uint8_t)(t * 2.0f * 127.0f);
+        return rgb565(0, g, 255 - (uint8_t)(t * 2.0f * 255.0f));
+    } else {
+        uint8_t r = (uint8_t)((t - 0.5f) * 2.0f * 255.0f);
+        uint8_t g = 255 - (uint8_t)((t - 0.5f) * 2.0f * 127.0f);
+        return rgb565(r, g, 0);
+    }
+}
+
+static void project(float wx, float wy, float wz, float yaw, float pitch,
+                    float& sx, float& sy) {
+    float cy = cosf(yaw), sy_ = sinf(yaw);
+    float cp = cosf(pitch), sp = sinf(pitch);
+    float rx = wx * cy + wz * sy_;
+    float ry = wy;
+    float rz = -wx * sy_ + wz * cy;
+    float tx = rx;
+    float ty = ry * cp - rz * sp;
+    sx = tx;
+    sy = -ty;
+}
+
+static void fitScale(const float* xs, const float* ys, const float* zs, int count,
+                     float yaw, float pitch, float& scale, float& ox, float& oy) {
+    if (count < 2) { scale = 1.0f; ox = VIEW_CX; oy = VIEW_CY; return; }
+    float mnX = 1e10f, mxX = -1e10f, mnY = 1e10f, mxY = -1e10f;
+    for (int i = 0; i < count; i++) {
+        float sx, sy;
+        project(xs[i], ys[i], zs[i], yaw, pitch, sx, sy);
+        if (sx < mnX) mnX = sx; if (sx > mxX) mxX = sx;
+        if (sy < mnY) mnY = sy; if (sy > mxY) mxY = sy;
+    }
+    float rX = mxX - mnX; if (rX < 0.01f) rX = 0.01f;
+    float rY = mxY - mnY; if (rY < 0.01f) rY = 0.01f;
+    float avW = (float)(SCREEN_W - 24);
+    float avH = (float)(VIEW_BOT - VIEW_TOP - 6);
+    float sX = avW / rX, sY = avH / rY;
+    scale = (sX < sY) ? sX : sY;
+    if (scale > 80.0f) scale = 80.0f;
+    ox = VIEW_CX - (mnX + mxX) * 0.5f * scale;
+    oy = VIEW_CY + (mnY + mxY) * 0.5f * scale;
+}
+
+static void drawAxis(float yaw, float pitch, float ox, float oy, float scale) {
+    float pts[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+    uint16_t cols[3] = {TFT_RED, TFT_GREEN, TFT_BLUE};
+    int x0 = SCREEN_W - 20, y0 = VIEW_BOT - 4;
+    for (int a = 0; a < 3; a++) {
+        float sx, sy;
+        project(pts[a][0] * AXIS_SIZE, pts[a][1] * AXIS_SIZE, pts[a][2] * AXIS_SIZE,
+                yaw, pitch, sx, sy);
+        int ex = x0 + (int)(sx * 0.4f);
+        int ey = y0 + (int)(sy * 0.4f);
+        M5Cardputer.Display.drawLine(x0, y0, ex, ey, cols[a]);
+    }
+    M5Cardputer.Display.drawPixel(x0, y0, TFT_WHITE);
+}
 
 void Display::begin() {
     M5Cardputer.Display.setRotation(1);
-    M5Cardputer.Display.setColorDepth(16);
     M5Cardputer.Display.setTextSize(1);
+    clear();
 }
 
 void Display::clear() {
     M5Cardputer.Display.fillScreen(TFT_BLACK);
 }
 
-void Display::drawError(const char* msg) {
-    M5Cardputer.Display.fillScreen(TFT_RED);
-    M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_RED);
-    M5Cardputer.Display.setCursor(4, VIEW_H / 2 - 8);
-    M5Cardputer.Display.print(msg);
-}
-
-void Display::drawIdle(bool imuOk, bool sdOk, int fileCount, float batteryV) {
+void Display::drawIdle(bool recordingAvailable, int fileCount, float batteryV) {
     M5Cardputer.Display.fillScreen(TFT_BLACK);
+    M5Cardputer.Display.setCursor(4, 10);
     M5Cardputer.Display.setTextColor(TFT_CYAN);
-    M5Cardputer.Display.setCursor(8, 8);
-    M5Cardputer.Display.print("3D Tracker");
+    M5Cardputer.Display.printf("Cardputer IMU Tracker");
 
-    M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    M5Cardputer.Display.setCursor(8, 32);
-    M5Cardputer.Display.print("[R] Start Recording");
-    M5Cardputer.Display.setCursor(8, 50);
-    M5Cardputer.Display.print("[P] Playback Trajectory");
+    M5Cardputer.Display.setCursor(4, 28);
+    M5Cardputer.Display.setTextColor(TFT_WHITE);
+    M5Cardputer.Display.printf("IMU: %s", recordingAvailable ? "OK" : "N/A");
+    M5Cardputer.Display.setCursor(4, 40);
+    M5Cardputer.Display.printf("SD:  %s (%d files)", recordingAvailable ? "OK" : "N/A", fileCount);
+    M5Cardputer.Display.setCursor(4, 52);
+    M5Cardputer.Display.printf("Bat: %.2fV", batteryV);
 
-    M5Cardputer.Display.setCursor(8, 76);
-    M5Cardputer.Display.setTextColor(imuOk ? TFT_GREEN : TFT_RED);
-    M5Cardputer.Display.printf("IMU: %s", imuOk ? "OK" : "N/A");
-
-    M5Cardputer.Display.setCursor(8, 92);
-    M5Cardputer.Display.setTextColor(sdOk ? TFT_GREEN : TFT_RED);
-    M5Cardputer.Display.printf("SD: %s", sdOk ? "Ready" : "N/A");
-
-    M5Cardputer.Display.setCursor(120, 76);
-    M5Cardputer.Display.setTextColor(TFT_YELLOW);
-    M5Cardputer.Display.printf("Files: %d", fileCount);
-
-    M5Cardputer.Display.setCursor(120, 92);
-    M5Cardputer.Display.printf("Bat: %.1fV", batteryV);
+    M5Cardputer.Display.setCursor(4, 72);
+    M5Cardputer.Display.setTextColor(TFT_GREEN);
+    M5Cardputer.Display.printf("R: Record");
+    M5Cardputer.Display.setCursor(4, 84);
+    M5Cardputer.Display.printf("P: Playback");
+    M5Cardputer.Display.setCursor(4, 96);
+    M5Cardputer.Display.setTextColor(TFT_DARKGREY);
+    M5Cardputer.Display.printf("2/4/6/8: Rotate view");
 }
 
-static uint16_t heightColor(float z, float minZ, float maxZ) {
-    float range = maxZ - minZ;
-    if (range < 0.001f) return TFT_GREEN;
-    float t = (z - minZ) / range;
-    if (t < 0.25f) return M5Cardputer.Display.color565(0, t * 1020, 255);
-    if (t < 0.5f)  return M5Cardputer.Display.color565(0, 255, 255 - (t - 0.25f) * 1020);
-    if (t < 0.75f) return M5Cardputer.Display.color565((t - 0.5f) * 1020, 255, 0);
-    return M5Cardputer.Display.color565(255, 255 - (t - 0.75f) * 1020, 0);
-}
+static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, int count,
+                             int currentIdx, float yaw, float pitch, const float range[6],
+                             const char* line1, const char* line2) {
+    auto& d = M5Cardputer.Display;
+    d.fillRect(0, VIEW_TOP, SCREEN_W, VIEW_BOT - VIEW_TOP, TFT_BLACK);
 
-void Display::drawRecording(const float* pathX, const float* pathY, const float* pathZ,
-                             int count, int elapsedSec,
-                             float minX, float maxX, float minY, float maxY,
-                             float minZ, float maxZ) {
-    M5Cardputer.Display.fillRect(0, 0, XY_W, VIEW_AREA_H, TFT_BLACK);
-    M5Cardputer.Display.fillRect(XY_W + 2, 0, ZBAR_W + 12, VIEW_AREA_H, TFT_BLACK);
-
-    if (count > 1) {
-        float rangeX = maxX - minX;
-        float rangeY = maxY - minY;
-        if (rangeX < 0.01f) rangeX = 0.01f;
-        if (rangeY < 0.01f) rangeY = 0.01f;
-
-        const int margin = 4;
-        const int drawW = XY_W - margin * 2;
-        const int drawH = VIEW_AREA_H - margin * 2;
-        const float scale = fminf(drawW / rangeX, drawH / rangeY);
-        const float ox = (float)margin + (drawW - scale * rangeX) * 0.5f;
-        const float oy = (float)margin + (drawH - scale * rangeY) * 0.5f;
-
-        int prevX = -1, prevY = -1;
-        for (int i = 0; i < count; i++) {
-            int sx = (int)(ox + (pathX[i] - minX) * scale);
-            int sy = (int)(oy + (pathY[i] - minY) * scale);
-            sy = VIEW_AREA_H - 1 - sy;
-            if (prevX >= 0) {
-                M5Cardputer.Display.drawLine(prevX, prevY, sx, sy,
-                    heightColor(pathZ[i], minZ, maxZ));
-            }
-            prevX = sx; prevY = sy;
+    if (count < 2) {
+        d.setCursor(4, VIEW_CY - 4);
+        d.setTextColor(TFT_DARKGREY);
+        d.printf("No data");
+        d.fillRect(0, STATUS_Y, SCREEN_W, SCREEN_H - STATUS_Y, TFT_BLACK);
+        d.setCursor(4, STATUS_Y + 2);
+        d.setTextColor(TFT_CYAN);
+        d.printf("%s", line1);
+        if (line2) {
+            d.setCursor(120, STATUS_Y + 2);
+            d.printf("%s", line2);
         }
-        M5Cardputer.Display.fillCircle(prevX, prevY, 3, TFT_RED);
+        return;
     }
 
-    float cz = count > 0 ? pathZ[count - 1] : 0;
-    int bx = XY_W + 4, by = 2, bh = VIEW_AREA_H - 4;
-    M5Cardputer.Display.drawRect(bx, by, ZBAR_W, bh, TFT_DARKGREY);
-    float zr = maxZ - minZ;
-    if (zr < 0.01f) zr = 0.01f;
-    int zPos = by + (int)((1.0f - (cz - minZ) / zr) * (bh - 3));
-    M5Cardputer.Display.fillCircle(bx + ZBAR_W / 2, zPos, 4, TFT_RED);
-    M5Cardputer.Display.setTextSize(1);
-    M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%.1f", maxZ);
-    M5Cardputer.Display.setCursor(bx, by);
-    M5Cardputer.Display.print(buf);
-    snprintf(buf, sizeof(buf), "%.1f", minZ);
-    M5Cardputer.Display.setCursor(bx, by + bh - 10);
-    M5Cardputer.Display.print(buf);
+    float scale, ox, oy;
+    fitScale(xs, ys, zs, count, yaw, pitch, scale, ox, oy);
 
-    char left[28];
-    snprintf(left, sizeof(left), "REC %02d:%02d  N=%d",
-             elapsedSec / 60, elapsedSec % 60, count);
-    int sbY = VIEW_BOT;
-    M5Cardputer.Display.fillRect(0, sbY, VIEW_W, STATUS_H, TFT_NAVY);
-    M5Cardputer.Display.drawFastHLine(0, sbY, VIEW_W, TFT_BLUE);
-    M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_NAVY);
-    M5Cardputer.Display.setCursor(4, sbY + 5);
-    M5Cardputer.Display.print(left);
-    M5Cardputer.Display.setCursor(VIEW_W - M5Cardputer.Display.textWidth("[R] Stop") - 4, sbY + 5);
-    M5Cardputer.Display.print("[R] Stop");
-}
+    float minZ = range[4], maxZ = range[5];
+    if (minZ >= maxZ) { minZ = maxZ - 0.01f; }
 
-void Display::drawPlayback(const float* pathX, const float* pathY, const float* pathZ,
-                            int count, int currentIdx, int elapsedSec,
-                            float minX, float maxX, float minY, float maxY,
-                            float minZ, float maxZ) {
-    M5Cardputer.Display.fillRect(0, 0, XY_W, VIEW_AREA_H, TFT_BLACK);
-    M5Cardputer.Display.fillRect(XY_W + 2, 0, ZBAR_W + 12, VIEW_AREA_H, TFT_BLACK);
-
-    if (currentIdx > 1) {
-        float rangeX = maxX - minX;
-        float rangeY = maxY - minY;
-        if (rangeX < 0.01f) rangeX = 0.01f;
-        if (rangeY < 0.01f) rangeY = 0.01f;
-
-        const int margin = 4;
-        const int drawW = XY_W - margin * 2;
-        const int drawH = VIEW_AREA_H - margin * 2;
-        const float scale = fminf(drawW / rangeX, drawH / rangeY);
-        const float ox = (float)margin + (drawW - scale * rangeX) * 0.5f;
-        const float oy = (float)margin + (drawH - scale * rangeY) * 0.5f;
-
-        int prevX = -1, prevY = -1;
-        for (int i = 0; i < currentIdx; i++) {
-            int sx = (int)(ox + (pathX[i] - minX) * scale);
-            int sy = (int)(oy + (pathY[i] - minY) * scale);
-            sy = VIEW_AREA_H - 1 - sy;
-            if (prevX >= 0) {
-                M5Cardputer.Display.drawLine(prevX, prevY, sx, sy,
-                    heightColor(pathZ[i], minZ, maxZ));
-            }
-            prevX = sx; prevY = sy;
-        }
-        M5Cardputer.Display.fillCircle(prevX, prevY, 3, TFT_RED);
+    int endIdx = (currentIdx > 0 && currentIdx <= count) ? currentIdx : count;
+    for (int i = 1; i < endIdx; i++) {
+        float s1x, s1y, s2x, s2y;
+        project(xs[i-1], ys[i-1], zs[i-1], yaw, pitch, s1x, s1y);
+        project(xs[i], ys[i], zs[i], yaw, pitch, s2x, s2y);
+        int x1 = (int)(s1x * scale + ox);
+        int y1 = (int)(s1y * scale + oy);
+        int x2 = (int)(s2x * scale + ox);
+        int y2 = (int)(s2y * scale + oy);
+        float t = (zs[i] - minZ) / (maxZ - minZ);
+        d.drawLine(x1, y1, x2, y2, heatColor(t));
     }
 
-    float cz = currentIdx > 0 ? pathZ[currentIdx - 1] : 0;
-    int bx = XY_W + 4, by = 2, bh = VIEW_AREA_H - 4;
-    M5Cardputer.Display.drawRect(bx, by, ZBAR_W, bh, TFT_DARKGREY);
-    float zr = maxZ - minZ;
-    if (zr < 0.01f) zr = 0.01f;
-    int zPos = by + (int)((1.0f - (cz - minZ) / zr) * (bh - 3));
-    M5Cardputer.Display.fillCircle(bx + ZBAR_W / 2, zPos, 4, TFT_RED);
-    M5Cardputer.Display.setTextSize(1);
-    M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%.1f", maxZ);
-    M5Cardputer.Display.setCursor(bx, by);
-    M5Cardputer.Display.print(buf);
-    snprintf(buf, sizeof(buf), "%.1f", minZ);
-    M5Cardputer.Display.setCursor(bx, by + bh - 10);
-    M5Cardputer.Display.print(buf);
+    if (currentIdx > 0 && currentIdx <= count) {
+        float sx, sy;
+        float minZ2 = range[4], maxZ2 = range[5];
+        if (minZ2 >= maxZ2) { minZ2 = maxZ2 - 0.01f; }
+        project(xs[currentIdx-1], ys[currentIdx-1], zs[currentIdx-1], yaw, pitch, sx, sy);
+        int px = (int)(sx * scale + ox);
+        int py = (int)(sy * scale + oy);
+        d.fillCircle(px, py, 3, TFT_WHITE);
+    }
 
-    int totalSec = count * 20 / 1000;
-    char left[28];
-    snprintf(left, sizeof(left), "PLAY %02d:%02d/%02d:%02d",
-             elapsedSec / 60, elapsedSec % 60, totalSec / 60, totalSec % 60);
-    int sbY = VIEW_BOT;
-    M5Cardputer.Display.fillRect(0, sbY, VIEW_W, STATUS_H, TFT_NAVY);
-    M5Cardputer.Display.drawFastHLine(0, sbY, VIEW_W, TFT_BLUE);
-    M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_NAVY);
-    M5Cardputer.Display.setCursor(4, sbY + 5);
-    M5Cardputer.Display.print(left);
-    M5Cardputer.Display.setCursor(VIEW_W - M5Cardputer.Display.textWidth("[P] Exit") - 4, sbY + 5);
-    M5Cardputer.Display.print("[P] Exit");
+    drawAxis(yaw, pitch, ox, oy, scale);
+
+    d.fillRect(0, STATUS_Y, SCREEN_W, SCREEN_H - STATUS_Y, TFT_BLACK);
+    d.setCursor(4, STATUS_Y + 2);
+    d.setTextColor(TFT_CYAN);
+    d.printf("%s", line1);
+    if (line2) {
+        d.setCursor(120, STATUS_Y + 2);
+        d.printf("%s", line2);
+    }
+}
+
+void Display::drawRecording(const float* xs, const float* ys, const float* zs, int count,
+                            int currentIdx, float yaw, float pitch,
+                            const float range[6], int totalSamples, const char* status) {
+    char buf1[32], buf2[32];
+    int sec = (totalSamples * 20) / 1000;
+    snprintf(buf1, sizeof(buf1), "REC %02d:%02d", sec / 60, sec % 60);
+    snprintf(buf2, sizeof(buf2), "%s", status ? status : "");
+    drawTrajectory3D(xs, ys, zs, count, currentIdx, yaw, pitch, range, buf1, buf2);
+}
+
+void Display::drawPlayback(const float* xs, const float* ys, const float* zs, int count,
+                           int currentIdx, float yaw, float pitch,
+                           const float range[6], int frame, int total, const char* status) {
+    char buf1[32], buf2[32];
+    int sec = (frame * 20) / 1000;
+    int totalSec = (total * 20) / 1000;
+    snprintf(buf1, sizeof(buf1), "PLAY %02d:%02d/%02d:%02d",
+             sec / 60, sec % 60, totalSec / 60, totalSec % 60);
+    snprintf(buf2, sizeof(buf2), "%s", status ? status : "");
+    drawTrajectory3D(xs, ys, zs, count, currentIdx, yaw, pitch, range, buf1, buf2);
 }
 
 void Display::drawFileList(const char* const* names, int count, int selection) {
-    M5Cardputer.Display.fillScreen(TFT_BLACK);
-    M5Cardputer.Display.setTextColor(TFT_CYAN);
-    M5Cardputer.Display.setCursor(4, 4);
-    M5Cardputer.Display.print("Select File:");
-    M5Cardputer.Display.drawFastHLine(0, 16, VIEW_W, TFT_DARKGREY);
-
-    int start = (selection / 5) * 5;
-    int end = start + 5;
-    if (end > count) end = count;
-
-    for (int i = start; i < end; i++) {
-        int y = 22 + (i - start) * 20;
+    auto& d = M5Cardputer.Display;
+    d.fillScreen(TFT_BLACK);
+    d.setCursor(4, 4);
+    d.setTextColor(TFT_CYAN);
+    d.printf("Select file [P:back]");
+    for (int i = 0; i < count && i < 8; i++) {
+        d.setCursor(4, 18 + i * 14);
         if (i == selection) {
-            M5Cardputer.Display.fillRect(0, y, VIEW_W, 18, TFT_BLUE);
-            M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_BLUE);
+            d.setTextColor(TFT_BLACK, TFT_WHITE);
+            d.printf("> %s <", names[i]);
         } else {
-            M5Cardputer.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+            d.setTextColor(TFT_WHITE);
+            d.printf(" %s", names[i]);
         }
-        M5Cardputer.Display.setCursor(8, y + 2);
-        M5Cardputer.Display.printf("%d. %s", i + 1, names[i]);
     }
+}
 
-    M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    M5Cardputer.Display.setCursor(4, VIEW_H - 12);
-    M5Cardputer.Display.print("[Enter] Select  [P] Cancel");
+void Display::drawError(const char* msg) {
+    auto& d = M5Cardputer.Display;
+    d.fillScreen(TFT_RED);
+    d.setCursor(4, VIEW_CY - 4);
+    d.setTextColor(TFT_WHITE);
+    d.printf("ERROR: %s", msg);
 }

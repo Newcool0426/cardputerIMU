@@ -14,8 +14,11 @@ public:
     void reset();
 
     void setGyroBias(float bx, float by, float bz);
+    void setBeta(float b);
+
     void update(float ax, float ay, float az, float gx, float gy, float gz, float dt);
 
+    bool isStationary() const;
     Point3D getPosition() const;
     const Point3D* getHistory() const;
     int getHistoryCount() const;
@@ -27,7 +30,7 @@ public:
 private:
     struct MadgwickFilter {
         float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-        float beta = 0.1f;
+        float beta = 0.3f;
         void update(float gx, float gy, float gz, float ax, float ay, float az, float dt);
     };
 
@@ -36,8 +39,13 @@ private:
     Point3D velocity{};
     Point3D history[MAX_HISTORY];
     int historyCount = 0;
+    int totalSamples = 0;
     Point3D minBound{}, maxBound{};
-    float hpfAlpha = 0.98f;
-    float velLpf[3]{};
     float gyroBias[3]{};
+
+    float accelLpf[3]{};
+    float accelHpfAlpha = 0.1f;
+
+    bool stationary = false;
+    int stationaryFrames = 0;
 };
