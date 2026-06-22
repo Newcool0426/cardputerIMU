@@ -235,17 +235,18 @@ void loop() {
 
         if (keyChange && keyPressed) {
             auto ks = M5Cardputer.Keyboard.keysState();
+            if (ks.left)  { gYaw -= 0.15f; }
+            if (ks.right) { gYaw += 0.15f; }
+            if (ks.up)    { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
+            if (ks.down)  { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
             for (auto c : ks.word) {
                 if (c == '4') { gYaw -= 0.15f; }
                 if (c == '6') { gYaw += 0.15f; }
                 if (c == '8') { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
                 if (c == '2') { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
-            }
-            for (auto c : ks.word) {
                 if (c == 'r' || c == 'R') {
                     stopRecording();
                     Display::clear();
-                    break;
                 }
             }
         }
@@ -319,17 +320,18 @@ void loop() {
 
         if (keyChange && keyPressed) {
             auto ks = M5Cardputer.Keyboard.keysState();
+            if (ks.left)  { gYaw -= 0.15f; }
+            if (ks.right) { gYaw += 0.15f; }
+            if (ks.up)    { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
+            if (ks.down)  { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
             for (auto c : ks.word) {
                 if (c == '4') { gYaw -= 0.15f; }
                 if (c == '6') { gYaw += 0.15f; }
                 if (c == '8') { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
                 if (c == '2') { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
-            }
-            for (auto c : ks.word) {
                 if (c == 'p' || c == 'P') {
                     enterIdle();
                     Display::clear();
-                    break;
                 }
             }
         }

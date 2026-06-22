@@ -18,8 +18,14 @@ jobs:
         run: pip install platformio
       - name: Build firmware
         run: pio run
+      - name: Rename firmware
+        run: |
+          f=$(ls .pio/build/*/firmware.bin | head -1)
+          d=$(dirname "$f")
+          cp "$f" "$d/cardputerIMU.bin"
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
           name: cardputer-imu-firmware
-          path: .pio/build/*/firmware.bin
+          path: .pio/build/*/cardputerIMU.bin
+          compression-level: 0

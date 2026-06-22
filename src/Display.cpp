@@ -252,7 +252,19 @@ static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, 
         float scale, ox, oy;
         fitScale(xs, ys, zs, count, yaw, pitch, scale, ox, oy);
 
-        drawAxisFrame(yaw, pitch, scale, ox, oy, range);
+        float mnX = xs[0], mxX = xs[0];
+        float mnY = ys[0], mxY = ys[0];
+        float mnZ = zs[0], mxZ = zs[0];
+        for (int i = 1; i < count; i++) {
+            if (xs[i] < mnX) mnX = xs[i];
+            if (xs[i] > mxX) mxX = xs[i];
+            if (ys[i] < mnY) mnY = ys[i];
+            if (ys[i] > mxY) mxY = ys[i];
+            if (zs[i] < mnZ) mnZ = zs[i];
+            if (zs[i] > mxZ) mxZ = zs[i];
+        }
+        float visRange[6] = {mnX, mxX, mnY, mxY, mnZ, mxZ};
+        drawAxisFrame(yaw, pitch, scale, ox, oy, visRange);
 
         float minZ = range[4], maxZ = range[5];
         if (minZ >= maxZ) { minZ = maxZ - 0.01f; }
