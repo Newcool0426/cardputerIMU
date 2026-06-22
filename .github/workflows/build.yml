@@ -22,4 +22,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cardputer-imu-firmware
-          path: .pio/build/*/firmware.bin
+          path: .pio/build/*/cardputerIMU.bin
