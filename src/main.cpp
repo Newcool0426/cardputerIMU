@@ -1,121 +1,373 @@
 #include <M5Cardputer.h>
+#include <cmath>
+#include <cstring>
 #include "Tracker.h"
 #include "Recorder.h"
+#include "PostProcessor.h"
 #include "Display.h"
 
-enum State { IDLE, RECORDING, PLAYBACK_SELECT, PLAYBACK };
-static Tracker tracker;
-static Recorder recorder;
-static State state = IDLE;
-static bool imuReady = false;
-static bool sdReady = false;
-static int gFileCount = 0;
-static int gPlayFileIndex = 0;
-static constexpr int SAMPLE_INTERVAL_US = 20000;
+enum class AppState : uint8_t {
+    IDLE,
+    RECORDING,
+    PLAYBACK_SELECT,
+    PLAYBACK
+};
 
-static float gDispX[Tracker::MAX_HISTORY];
-static float gDispY[Tracker::MAX_HISTORY];
-static float gDispZ[Tracker::MAX_HISTORY];
-static int gDispCount = 0;
-static float gRange[6];
+namespace {
+constexpr uint32_t SAMPLE_INTERVAL_US = 10000; // 100 Hz IMU capture
+constexpr uint16_t NOMINAL_SAMPLE_HZ = 100;
+constexpr uint32_t REC_DRAW_INTERVAL_MS = 85;  // ~12 Hz display refresh during recording
+constexpr uint32_t PB_DRAW_INTERVAL_MS = 50;   // 20 Hz playback refresh
+constexpr int MAX_OFFLINE_SAMPLES = 60000;     // up to 10 min @ 100 Hz (~1.68 MB PSRAM)
+constexpr int MAX_PLAYBACK_POINTS = 3000;
 
-static int gRecSampleCount = 0;
-static int gPbTotal = 0;
-static int gPbPlayed = 0;
+constexpr float DEFAULT_YAW = 0.785f;    // 45 deg
+constexpr float DEFAULT_PITCH = 0.55f;   // ~31 deg elevation (3D iso)
+constexpr float TOPDOWN_PITCH = 1.56f;   // ~89 deg (2D bird's-eye view)
 
-static float gYaw = 0.785f;
-static float gPitch = -0.524f;
+Tracker tracker;
+Recorder recorder;
+AppState appState = AppState::IDLE;
 
-static void addToDisplay(float x, float y, float z) {
-    if (gDispCount < Tracker::MAX_HISTORY) {
-        gDispX[gDispCount] = x;
-        gDispY[gDispCount] = y;
-        gDispZ[gDispCount] = z;
-        gDispCount++;
-    } else {
-        memmove(gDispX, gDispX + 1, (Tracker::MAX_HISTORY - 1) * sizeof(float));
-        memmove(gDispY, gDispY + 1, (Tracker::MAX_HISTORY - 1) * sizeof(float));
-        memmove(gDispZ, gDispZ + 1, (Tracker::MAX_HISTORY - 1) * sizeof(float));
-        gDispX[Tracker::MAX_HISTORY - 1] = x;
-        gDispY[Tracker::MAX_HISTORY - 1] = y;
-        gDispZ[Tracker::MAX_HISTORY - 1] = z;
+bool imuReady = false;
+bool sdReady = false;
+int gFileCount = 0;
+char gFileList[Recorder::MAX_FILES][64];
+int gPlayFileIndex = 0;
+char gLastSaved[64] = {};
+
+// 3D camera angles (Z-up)
+float gYaw = DEFAULT_YAW;
+float gPitch = DEFAULT_PITCH;
+bool gTopDown = false;
+
+// Recording timing
+uint32_t gRecStartMs = 0;
+uint32_t gLastSampleUs = 0;
+uint32_t gLastRecDrawMs = 0;
+bool gRecForceDraw = false;
+
+// Playback data (allocated in PSRAM / heap while in PLAYBACK)
+PostProcessor::RawSample* gPbRawSamples = nullptr;
+int gPbRawCount = 0;
+Recorder::HeaderV2 gPbHeader{};
+
+PostProcessor::Result gPbOptResult;
+PostProcessor::Result gPbRtResult; // Real-time recorded trajectory for OPT vs RAW comparison
+
+bool gPbUseOpt = true;
+bool gPbLoopClosure = false;
+Tracker::Mode gPbMode = Tracker::Mode::PDR;
+bool gPbPaused = false;
+int gPbSpeedMul = 1; // 1x, 2x, 4x
+int gPbCursor = 0;
+float gPbSimSec = 0.0f;
+uint32_t gPbLastTickMs = 0;
+uint32_t gPbLastDrawMs = 0;
+bool gPbNeedsRedraw = true;
+
+bool gIdleNeedsRedraw = true;
+bool gListNeedsRedraw = true;
+
+const char* modeShortName(Tracker::Mode m) {
+    return (m == Tracker::Mode::PDR) ? "PDR" : "INS";
+}
+
+const char* modeLongName(Tracker::Mode m) {
+    return (m == Tracker::Mode::PDR) ? "PDR(Walk)" : "INS(3D)";
+}
+
+void refreshFileList() {
+    if (!sdReady) {
+        gFileCount = 0;
+        return;
+    }
+    gFileCount = recorder.getFileList(".bin", gFileList);
+    if (gFileCount > 0 && gPlayFileIndex >= gFileCount) {
+        gPlayFileIndex = gFileCount - 1;
+    } else if (gFileCount == 0) {
+        gPlayFileIndex = 0;
     }
 }
 
-static void computeRange() {
-    if (gDispCount == 0) return;
-    float mnX = gDispX[0], mxX = gDispX[0];
-    float mnY = gDispY[0], mxY = gDispY[0];
-    float mnZ = gDispZ[0], mxZ = gDispZ[0];
-    for (int i = 1; i < gDispCount; i++) {
-        if (gDispX[i] < mnX) mnX = gDispX[i];
-        if (gDispX[i] > mxX) mxX = gDispX[i];
-        if (gDispY[i] < mnY) mnY = gDispY[i];
-        if (gDispY[i] > mxY) mxY = gDispY[i];
-        if (gDispZ[i] < mnZ) mnZ = gDispZ[i];
-        if (gDispZ[i] > mxZ) mxZ = gDispZ[i];
-    }
-    gRange[0] = mnX; gRange[1] = mxX;
-    gRange[2] = mnY; gRange[3] = mxY;
-    gRange[4] = mnZ; gRange[5] = mxZ;
-}
-
-static void enterIdle() {
-    state = IDLE;
-    tracker.reset();
+void freePlaybackBuffers() {
+    PostProcessor::freeMem(gPbRawSamples);
+    gPbRawSamples = nullptr;
+    gPbRawCount = 0;
+    gPbOptResult.release();
+    gPbRtResult.release();
     recorder.closePlayback();
-    gDispCount = 0;
-    gRecSampleCount = 0;
-    gPlayFileIndex = 0;
-    gPbTotal = 0;
-    gPbPlayed = 0;
 }
 
-static void startRecording() {
-    if (!recorder.startRecording()) return;
-    tracker.reset();
-    gDispCount = 0;
-    gRecSampleCount = 0;
-    state = RECORDING;
-}
+void runCalibration(bool showDone) {
+    if (!imuReady) return;
 
-static void stopRecording() {
-    recorder.stopRecording();
-    enterIdle();
-}
+    constexpr int N = 150; // ~1.5s at 100Hz
+    double sumGx = 0, sumGy = 0, sumGz = 0;
+    double sumG = 0;
+    int valid = 0;
 
-static void selectAndPlay(int fileIndex) {
-    char list[Recorder::MAX_FILES][64];
-    int n = recorder.getFileList(".bin", list);
-    if (fileIndex >= 0 && fileIndex < n) {
-        Display::clear();
-        if (recorder.openPlayback(list[fileIndex])) {
-            recorder.seekPlaybackToStart();
-            float mnX=1e10f, mxX=-1e10f;
-            float mnY=1e10f, mxY=-1e10f;
-            float mnZ=1e10f, mxZ=-1e10f;
-            uint32_t readCount = 0;
-            Recorder::Sample ps;
-            while (recorder.readNextSample(ps)) {
-                if (ps.px < mnX) mnX = ps.px;
-                if (ps.px > mxX) mxX = ps.px;
-                if (ps.py < mnY) mnY = ps.py;
-                if (ps.py > mxY) mxY = ps.py;
-                if (ps.pz < mnZ) mnZ = ps.pz;
-                if (ps.pz > mxZ) mxZ = ps.pz;
-                readCount++;
-            }
-            gPbTotal = (int)readCount;
-            gRange[0] = mnX; gRange[1] = mxX;
-            gRange[2] = mnY; gRange[3] = mxY;
-            gRange[4] = mnZ; gRange[5] = mxZ;
-            recorder.seekPlaybackToStart();
-            gPbPlayed = 0;
-            gDispCount = 0;
-            state = PLAYBACK;
+    Display::drawCalibrating(0, "Keep Cardputer STILL!");
+    delay(250);
+
+    for (int i = 0; i < N; i++) {
+        M5.Imu.update();
+        float ax = 0, ay = 0, az = 1, gx = 0, gy = 0, gz = 0;
+        if (M5.Imu.getAccel(&ax, &ay, &az) && M5.Imu.getGyro(&gx, &gy, &gz)) {
+            sumGx += gx;
+            sumGy += gy;
+            sumGz += gz;
+            sumG += sqrtf(ax * ax + ay * ay + az * az);
+            valid++;
+        }
+        if ((i % 10) == 0 || i == N - 1) {
+            int pct = ((i + 1) * 100) / N;
+            Display::drawCalibrating(pct, "Keep Cardputer STILL!");
+        }
+        delay(10);
+    }
+
+    if (valid > 10) {
+        float bx = (float)(sumGx / valid);
+        float by = (float)(sumGy / valid);
+        float bz = (float)(sumGz / valid);
+        float gRef = (float)(sumG / valid);
+        tracker.setCalibration(bx, by, bz, gRef);
+        if (showDone) {
+            Display::drawCalibrating(100, "Calibration OK!");
+            delay(350);
         }
     }
 }
+
+void recomputePlaybackOptimized() {
+    if (!gPbRawSamples || gPbRawCount < 2) return;
+
+    char msg[48];
+    snprintf(msg, sizeof(msg), "Recomputing [%s%s]...",
+             modeShortName(gPbMode), gPbLoopClosure ? "+LOOP" : "");
+    Display::drawProcessing(msg);
+
+    PostProcessor::Options opts;
+    opts.mode = gPbMode;
+    opts.loopClosure = gPbLoopClosure;
+    opts.initGRef = gPbHeader.gRef;
+    opts.initGyroBias[0] = gPbHeader.gyroBiasX;
+    opts.initGyroBias[1] = gPbHeader.gyroBiasY;
+    opts.initGyroBias[2] = gPbHeader.gyroBiasZ;
+
+    PostProcessor::process(gPbRawSamples, gPbRawCount, opts, gPbOptResult, MAX_PLAYBACK_POINTS);
+    gPbNeedsRedraw = true;
+}
+
+void enterIdle() {
+    appState = AppState::IDLE;
+    freePlaybackBuffers();
+    tracker.reset();
+    refreshFileList();
+    gIdleNeedsRedraw = true;
+}
+
+void startRecording() {
+    if (!imuReady || !sdReady) return;
+
+    float bx, by, bz;
+    tracker.getGyroBias(bx, by, bz);
+    float gRef = tracker.getGravityRef();
+
+    // Brief 200ms orientation alignment to current holding posture
+    Display::drawProcessing("Aligning gravity...");
+    float sax = 0, say = 0, saz = 0;
+    int cnt = 0;
+    for (int i = 0; i < 20; i++) {
+        M5.Imu.update();
+        float ax = 0, ay = 0, az = 1;
+        if (M5.Imu.getAccel(&ax, &ay, &az)) {
+            sax += ax; say += ay; saz += az;
+            cnt++;
+        }
+        delay(10);
+    }
+
+    if (!recorder.startRecording((uint8_t)tracker.getMode(), NOMINAL_SAMPLE_HZ,
+                                 gRef, bx, by, bz)) {
+        Display::drawError("SD Open Fail");
+        delay(1500);
+        enterIdle();
+        return;
+    }
+
+    tracker.reset();
+    if (cnt > 0) {
+        tracker.alignOrientation(sax / cnt, say / cnt, saz / cnt);
+    }
+
+    gRecStartMs = millis();
+    gLastSampleUs = micros();
+    gLastRecDrawMs = 0;
+    gRecForceDraw = true;
+    appState = AppState::RECORDING;
+}
+
+void stopRecording() {
+    if (recorder.isRecording()) {
+        const char* fn = recorder.getCurrentFilename();
+        if (fn && fn[0] != '\0') {
+            strncpy(gLastSaved, (fn[0] == '/') ? (fn + 1) : fn, sizeof(gLastSaved) - 1);
+            gLastSaved[sizeof(gLastSaved) - 1] = '\0';
+        }
+        recorder.stopRecording();
+    }
+    enterIdle();
+}
+
+bool openAndOptimizePlayback(int fileIndex) {
+    if (fileIndex < 0 || fileIndex >= gFileCount) return false;
+    freePlaybackBuffers();
+
+    Display::drawProcessing("Loading recording...");
+    if (!recorder.openPlayback(gFileList[fileIndex])) {
+        Display::drawError("File Open Fail");
+        delay(1200);
+        return false;
+    }
+
+    gPbHeader = recorder.getPlaybackHeader();
+    uint32_t total = recorder.getPlaybackTotal();
+    if (total < 2) {
+        recorder.closePlayback();
+        Display::drawError("Too Few Samples");
+        delay(1200);
+        return false;
+    }
+
+    int loadCount = (total > (uint32_t)MAX_OFFLINE_SAMPLES) ? MAX_OFFLINE_SAMPLES : (int)total;
+    gPbRawSamples = (PostProcessor::RawSample*)PostProcessor::allocMem(
+        (size_t)loadCount * sizeof(PostProcessor::RawSample));
+
+    // Also downsample real-time recorded positions for OPT vs RAW comparison
+    int rtStride = (loadCount > MAX_PLAYBACK_POINTS)
+                       ? ((loadCount + MAX_PLAYBACK_POINTS - 1) / MAX_PLAYBACK_POINTS)
+                       : 1;
+    int rtCap = (loadCount + rtStride - 1) / rtStride + 1;
+    gPbRtResult.x = (float*)PostProcessor::allocMem((size_t)rtCap * sizeof(float));
+    gPbRtResult.y = (float*)PostProcessor::allocMem((size_t)rtCap * sizeof(float));
+    gPbRtResult.z = (float*)PostProcessor::allocMem((size_t)rtCap * sizeof(float));
+    gPbRtResult.t = (float*)PostProcessor::allocMem((size_t)rtCap * sizeof(float));
+
+    if (!gPbRawSamples || !gPbRtResult.x || !gPbRtResult.y || !gPbRtResult.z || !gPbRtResult.t) {
+        freePlaybackBuffers();
+        Display::drawError("Out of Memory");
+        delay(1200);
+        return false;
+    }
+
+    recorder.seekPlaybackToStart();
+    Recorder::Sample s;
+    float tAcc = 0.0f;
+    float rtDist = 0.0f;
+    float prevPx = 0.0f, prevPy = 0.0f, prevPz = 0.0f;
+    int rtIdx = 0;
+    int loaded = 0;
+
+    for (int i = 0; i < loadCount; i++) {
+        if (!recorder.readNextSample(s)) break;
+        float dt = (s.dt > 0.0005f && s.dt < 0.25f) ? s.dt : (1.0f / (float)gPbHeader.sampleRate);
+        if (loaded > 0) {
+            tAcc += dt;
+            float dx = s.px - prevPx, dy = s.py - prevPy, dz = s.pz - prevPz;
+            rtDist += sqrtf(dx * dx + dy * dy + dz * dz);
+        }
+        prevPx = s.px; prevPy = s.py; prevPz = s.pz;
+
+        gPbRawSamples[loaded].dt = dt;
+        gPbRawSamples[loaded].ax = s.ax;
+        gPbRawSamples[loaded].ay = s.ay;
+        gPbRawSamples[loaded].az = s.az;
+        gPbRawSamples[loaded].gx = s.gx;
+        gPbRawSamples[loaded].gy = s.gy;
+        gPbRawSamples[loaded].gz = s.gz;
+
+        if ((loaded % rtStride) == 0 && rtIdx < rtCap) {
+            gPbRtResult.x[rtIdx] = s.px;
+            gPbRtResult.y[rtIdx] = s.py;
+            gPbRtResult.z[rtIdx] = s.pz;
+            gPbRtResult.t[rtIdx] = tAcc;
+            rtIdx++;
+        }
+        loaded++;
+    }
+    recorder.closePlayback();
+
+    if (loaded < 2) {
+        freePlaybackBuffers();
+        return false;
+    }
+
+    // Ensure final RT point is included
+    if (rtIdx < rtCap && (loaded - 1) % rtStride != 0) {
+        gPbRtResult.x[rtIdx] = prevPx;
+        gPbRtResult.y[rtIdx] = prevPy;
+        gPbRtResult.z[rtIdx] = prevPz;
+        gPbRtResult.t[rtIdx] = tAcc;
+        rtIdx++;
+    }
+
+    gPbRtResult.count = rtIdx;
+    gPbRtResult.totalDistance = rtDist;
+    gPbRtResult.totalDuration = tAcc;
+    gPbRtResult.stepCount = 0;
+    if (rtIdx > 0) {
+        gPbRtResult.bounds[0] = gPbRtResult.bounds[1] = gPbRtResult.x[0];
+        gPbRtResult.bounds[2] = gPbRtResult.bounds[3] = gPbRtResult.y[0];
+        gPbRtResult.bounds[4] = gPbRtResult.bounds[5] = gPbRtResult.z[0];
+        for (int i = 1; i < rtIdx; i++) {
+            if (gPbRtResult.x[i] < gPbRtResult.bounds[0]) gPbRtResult.bounds[0] = gPbRtResult.x[i];
+            if (gPbRtResult.x[i] > gPbRtResult.bounds[1]) gPbRtResult.bounds[1] = gPbRtResult.x[i];
+            if (gPbRtResult.y[i] < gPbRtResult.bounds[2]) gPbRtResult.bounds[2] = gPbRtResult.y[i];
+            if (gPbRtResult.y[i] > gPbRtResult.bounds[3]) gPbRtResult.bounds[3] = gPbRtResult.y[i];
+            if (gPbRtResult.z[i] < gPbRtResult.bounds[4]) gPbRtResult.bounds[4] = gPbRtResult.z[i];
+            if (gPbRtResult.z[i] > gPbRtResult.bounds[5]) gPbRtResult.bounds[5] = gPbRtResult.z[i];
+        }
+    }
+
+    gPbRawCount = loaded;
+    gPbMode = (gPbHeader.mode == 0) ? Tracker::Mode::PDR : Tracker::Mode::INS;
+    gPbUseOpt = true;
+    gPbLoopClosure = false;
+    gPbPaused = false;
+    gPbSpeedMul = (tAcc > 40.0f) ? 2 : 1;
+
+    recomputePlaybackOptimized();
+
+    gPbCursor = 1;
+    gPbSimSec = 0.0f;
+    gPbLastTickMs = millis();
+    gPbLastDrawMs = 0;
+    gPbNeedsRedraw = true;
+    appState = AppState::PLAYBACK;
+    return true;
+}
+
+bool handleViewRotationKeys(const Keyboard_Class::KeysState& ks) {
+    bool changed = false;
+    for (auto c : ks.word) {
+        if (c == '4' || c == ',') { gYaw -= 0.18f; changed = true; }
+        else if (c == '6' || c == '/') { gYaw += 0.18f; changed = true; }
+        else if (c == '8' || c == ';') { gPitch += 0.15f; gTopDown = false; changed = true; }
+        else if (c == '2' || c == '.') { gPitch -= 0.15f; gTopDown = false; changed = true; }
+        else if (c == 't' || c == 'T') {
+            gTopDown = !gTopDown;
+            gPitch = gTopDown ? TOPDOWN_PITCH : DEFAULT_PITCH;
+            changed = true;
+        }
+    }
+
+    if (gPitch < 0.0f) gPitch = 0.0f;
+    if (gPitch > TOPDOWN_PITCH) gPitch = TOPDOWN_PITCH;
+    return changed;
+}
+} // namespace
 
 void setup() {
     auto cfg = M5.config();
@@ -125,215 +377,288 @@ void setup() {
     M5Cardputer.Display.setTextSize(1);
 
     Display::begin();
-    delay(500);
+    delay(200);
 
     int csPin = M5.getPin(m5::sd_spi_cs);
     sdReady = recorder.begin(csPin);
-
     imuReady = M5.Imu.isEnabled();
-    if (imuReady) {
-        float gx = 0, gy = 0, gz = 0;
-        for (int i = 0; i < 100; i++) {
-            M5.Imu.update();
-            float ax, ay, az, tgx, tgy, tgz;
-            M5.Imu.getAccel(&ax, &ay, &az);
-            M5.Imu.getGyro(&tgx, &tgy, &tgz);
-            gx += tgx; gy += tgy; gz += tgz;
-            delay(20);
-        }
-        gx /= 100; gy /= 100; gz /= 100;
-        tracker.setGyroBias(gx, gy, gz);
-    }
 
     tracker.begin();
-    gFileCount = 0;
+    tracker.setMode(Tracker::Mode::PDR);
+
+    if (imuReady) {
+        runCalibration(true);
+    }
+
+    refreshFileList();
+    gIdleNeedsRedraw = true;
 }
 
 void loop() {
-    M5Cardputer.update();
-    bool keyChange = M5Cardputer.Keyboard.isChange();
-    bool keyPressed = M5Cardputer.Keyboard.isPressed();
+    // During RECORDING, keep keyboard polling decoupled (~50Hz) so IMU runs cleanly at 100Hz
+    static uint32_t lastKeyPollMs = 0;
+    uint32_t nowMs = millis();
+    bool keyChange = false;
+    bool keyPressed = false;
 
-    static unsigned long lastRefresh = 0;
-    if (millis() - lastRefresh > 2000) {
-        lastRefresh = millis();
-        char list[Recorder::MAX_FILES][64];
-        gFileCount = recorder.getFileList(".bin", list);
+    if (appState != AppState::RECORDING || (nowMs - lastKeyPollMs) >= 20) {
+        lastKeyPollMs = nowMs;
+        M5Cardputer.update();
+        keyChange = M5Cardputer.Keyboard.isChange();
+        keyPressed = M5Cardputer.Keyboard.isPressed();
     }
 
-    switch (state) {
+    switch (appState) {
 
-    case IDLE: {
+    case AppState::IDLE: {
         if (keyChange && keyPressed) {
             auto ks = M5Cardputer.Keyboard.keysState();
             for (auto c : ks.word) {
                 if (c == 'r' || c == 'R') {
                     if (imuReady && sdReady) {
                         startRecording();
-                        Display::clear();
                     }
                     break;
-                }
-                if (c == 'p' || c == 'P') {
+                } else if (c == 'p' || c == 'P') {
+                    refreshFileList();
                     if (sdReady && gFileCount > 0) {
-                        state = PLAYBACK_SELECT;
-                        Display::clear();
+                        appState = AppState::PLAYBACK_SELECT;
+                        gListNeedsRedraw = true;
+                    }
+                    break;
+                } else if (c == 'm' || c == 'M') {
+                    tracker.setMode(tracker.getMode() == Tracker::Mode::PDR
+                                        ? Tracker::Mode::INS
+                                        : Tracker::Mode::PDR);
+                    gIdleNeedsRedraw = true;
+                    break;
+                } else if (c == 'c' || c == 'C') {
+                    if (imuReady) {
+                        runCalibration(true);
+                        gIdleNeedsRedraw = true;
                     }
                     break;
                 }
             }
         }
 
-        static unsigned long lastIdleRefresh = 0;
-        if (millis() - lastIdleRefresh > 1000) {
-            lastIdleRefresh = millis();
+        static uint32_t lastIdleRefreshMs = 0;
+        if (gIdleNeedsRedraw || (nowMs - lastIdleRefreshMs) >= 1500) {
+            lastIdleRefreshMs = nowMs;
+            gIdleNeedsRedraw = false;
             float bat = M5.Power.getBatteryVoltage();
-            if (!M5.Power.isCharging() && bat > 4.2f) bat = 4.2f;
-            Display::drawIdle(imuReady, sdReady, gFileCount, bat);
+            // M5.Power.getBatteryVoltage() may return mV (>100) or V
+            if (bat > 100.0f) bat *= 0.001f;
+            if (!M5.Power.isCharging() && bat > 4.25f) bat = 4.25f;
+            Display::drawIdle(imuReady, sdReady, gFileCount, bat,
+                              modeLongName(tracker.getMode()), gLastSaved);
         }
         break;
     }
 
-    case RECORDING: {
-        static unsigned long lastSampleUs = 0;
-        unsigned long now = micros();
-
-        if (now - lastSampleUs >= (unsigned long)SAMPLE_INTERVAL_US) {
-            float dt = SAMPLE_INTERVAL_US * 1e-6f;
-            lastSampleUs = now;
+    case AppState::RECORDING: {
+        uint32_t nowUs = micros();
+        uint32_t elapsedUs = nowUs - gLastSampleUs;
+        if (elapsedUs >= SAMPLE_INTERVAL_US) {
+            float dt = (float)elapsedUs * 1e-6f;
+            if (dt > 0.05f) dt = 0.05f;
+            if (dt < 0.001f) dt = 0.001f;
+            gLastSampleUs = nowUs;
 
             M5.Imu.update();
-            float ax, ay, az, gx, gy, gz;
-            if (!M5.Imu.getAccel(&ax, &ay, &az)) break;
-            if (!M5.Imu.getGyro(&gx, &gy, &gz)) break;
+            float ax = 0, ay = 0, az = 1, gx = 0, gy = 0, gz = 0;
+            if (M5.Imu.getAccel(&ax, &ay, &az) && M5.Imu.getGyro(&gx, &gy, &gz)) {
+                tracker.update(ax, ay, az, gx, gy, gz, dt);
+                auto pos = tracker.getPosition();
+                auto q = tracker.getQuaternion();
 
-            tracker.update(ax, ay, az, gx, gy, gz, dt);
-            auto pos = tracker.getPosition();
+                Recorder::Sample s;
+                s.dt = dt;
+                s.ax = ax; s.ay = ay; s.az = az;
+                s.gx = gx; s.gy = gy; s.gz = gz;
+                s.q0 = q.q0; s.q1 = q.q1; s.q2 = q.q2; s.q3 = q.q3;
+                s.px = pos.x; s.py = pos.y; s.pz = pos.z;
 
-            Recorder::Sample s;
-            s.ax = ax; s.ay = ay; s.az = az;
-            s.gx = gx; s.gy = gy; s.gz = gz;
-            s.q0 = 0; s.q1 = 0; s.q2 = 0; s.q3 = 0;
-            s.px = pos.x; s.py = pos.y; s.pz = pos.z;
-
-            if (!recorder.writeSample(s)) {
-                stopRecording();
-                Display::drawError("SD Write Fail");
-                delay(2000);
-                Display::clear();
-                break;
+                if (!recorder.writeSample(s)) {
+                    stopRecording();
+                    Display::drawError("SD Write Fail");
+                    delay(1500);
+                    gIdleNeedsRedraw = true;
+                    break;
+                }
             }
-            gRecSampleCount++;
-
-            addToDisplay(pos.x, pos.y, pos.z);
-            computeRange();
-            Display::drawRecording(gDispX, gDispY, gDispZ, gDispCount,
-                                   gDispCount, gYaw, gPitch, gRange,
-                                   gRecSampleCount,
-                                   tracker.isStationary() ? "STAT" : "");
         }
 
         if (keyChange && keyPressed) {
             auto ks = M5Cardputer.Keyboard.keysState();
-            if (ks.left)  { gYaw -= 0.15f; }
-            if (ks.right) { gYaw += 0.15f; }
-            if (ks.up)    { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
-            if (ks.down)  { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
+            if (handleViewRotationKeys(ks)) {
+                gRecForceDraw = true;
+            }
             for (auto c : ks.word) {
-                if (c == '4') { gYaw -= 0.15f; }
-                if (c == '6') { gYaw += 0.15f; }
-                if (c == '8') { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
-                if (c == '2') { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
                 if (c == 'r' || c == 'R') {
                     stopRecording();
-                    Display::clear();
+                    break;
                 }
             }
+            if (appState != AppState::RECORDING) break;
+        }
+
+        // Decoupled display redraw (~12 Hz)
+        if (gRecForceDraw || (nowMs - gLastRecDrawMs) >= REC_DRAW_INTERVAL_MS) {
+            gLastRecDrawMs = nowMs;
+            gRecForceDraw = false;
+            float bounds[6];
+            tracker.getBounds(bounds);
+            int recSec = (int)((nowMs - gRecStartMs) / 1000);
+            Display::drawRecording(tracker.getHistoryX(),
+                                   tracker.getHistoryY(),
+                                   tracker.getHistoryZ(),
+                                   tracker.getHistoryCount(),
+                                   gYaw, gPitch, bounds, recSec,
+                                   modeShortName(tracker.getMode()),
+                                   tracker.isStationary() ? "STAT" : "",
+                                   tracker.getStepCount(),
+                                   tracker.getTotalDistance());
         }
         break;
     }
 
-    case PLAYBACK_SELECT: {
+    case AppState::PLAYBACK_SELECT: {
         if (keyChange && keyPressed) {
             auto ks = M5Cardputer.Keyboard.keysState();
-
-            if (ks.del || ks.enter) {
-                selectAndPlay(gPlayFileIndex);
+            if (ks.enter) {
+                if (!openAndOptimizePlayback(gPlayFileIndex)) {
+                    gListNeedsRedraw = true;
+                }
+                break;
+            }
+            if (ks.del) {
+                enterIdle();
                 break;
             }
 
-            if (ks.word.size() > 0) {
-                char c = ks.word[0];
+            for (auto c : ks.word) {
                 if (c == 'p' || c == 'P') {
                     enterIdle();
-                    Display::clear();
+                    break;
+                } else if (c == '8' || c == ';') {
+                    if (gPlayFileIndex > 0) { gPlayFileIndex--; gListNeedsRedraw = true; }
+                } else if (c == '2' || c == '.') {
+                    if (gPlayFileIndex + 1 < gFileCount) { gPlayFileIndex++; gListNeedsRedraw = true; }
                 } else if (c >= '1' && c <= '9') {
                     int idx = c - '1';
-                    if (idx < gFileCount) gPlayFileIndex = idx;
+                    if (idx < gFileCount) { gPlayFileIndex = idx; gListNeedsRedraw = true; }
                 } else if (c == '\r' || c == '\n') {
-                    selectAndPlay(gPlayFileIndex);
+                    if (!openAndOptimizePlayback(gPlayFileIndex)) {
+                        gListNeedsRedraw = true;
+                    }
+                    break;
                 }
             }
+            if (appState != AppState::PLAYBACK_SELECT) break;
         }
 
-        char list[Recorder::MAX_FILES][64];
-        int n = recorder.getFileList(".bin", list);
-        if (n > 0 && gPlayFileIndex >= n) gPlayFileIndex = n - 1;
-        const char* names[Recorder::MAX_FILES];
-        for (int i = 0; i < n; i++) names[i] = list[i];
-        Display::drawFileList(names, n, gPlayFileIndex);
+        if (gListNeedsRedraw) {
+            gListNeedsRedraw = false;
+            const char* names[Recorder::MAX_FILES];
+            for (int i = 0; i < gFileCount; i++) names[i] = gFileList[i];
+            Display::drawFileList(names, gFileCount, gPlayFileIndex);
+        }
         break;
     }
 
-    case PLAYBACK: {
-        static unsigned long pbLastMs = 0;
-        static bool pbEndDrawn = false;
-
-        if (gPbPlayed == 0) {
-            pbLastMs = 0;
-            pbEndDrawn = false;
-        }
-
-        unsigned long now = millis();
-
-        if (gPbPlayed < gPbTotal) {
-            bool timeToDraw = (gPbPlayed == 0) || (now - pbLastMs >= 20);
-            if (timeToDraw) {
-                pbLastMs = now;
-                Recorder::Sample s;
-                if (recorder.readNextSample(s)) {
-                    addToDisplay(s.px, s.py, s.pz);
-                    Display::drawPlayback(gDispX, gDispY, gDispZ, gDispCount,
-                                          gDispCount, gYaw, gPitch, gRange,
-                                          gPbPlayed + 1, gPbTotal, "");
-                    gPbPlayed++;
-                }
-            }
-        } else {
-            if (!pbEndDrawn) {
-                Display::drawPlayback(gDispX, gDispY, gDispZ, gDispCount,
-                                      gDispCount, gYaw, gPitch, gRange,
-                                      gPbTotal, gPbTotal, "END");
-                pbEndDrawn = true;
-            }
+    case AppState::PLAYBACK: {
+        const PostProcessor::Result& active = gPbUseOpt ? gPbOptResult : gPbRtResult;
+        if (active.count < 2) {
+            enterIdle();
+            break;
         }
 
         if (keyChange && keyPressed) {
             auto ks = M5Cardputer.Keyboard.keysState();
-            if (ks.left)  { gYaw -= 0.15f; }
-            if (ks.right) { gYaw += 0.15f; }
-            if (ks.up)    { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
-            if (ks.down)  { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
+            if (handleViewRotationKeys(ks)) {
+                gPbNeedsRedraw = true;
+            }
+            if (ks.del) {
+                enterIdle();
+                break;
+            }
             for (auto c : ks.word) {
-                if (c == '4') { gYaw -= 0.15f; }
-                if (c == '6') { gYaw += 0.15f; }
-                if (c == '8') { gPitch -= 0.15f; if (gPitch < -1.4f) gPitch = -1.4f; }
-                if (c == '2') { gPitch += 0.15f; if (gPitch >  1.4f) gPitch =  1.4f; }
                 if (c == 'p' || c == 'P') {
                     enterIdle();
-                    Display::clear();
+                    break;
+                } else if (c == ' ') {
+                    gPbPaused = !gPbPaused;
+                    gPbLastTickMs = nowMs;
+                    gPbNeedsRedraw = true;
+                } else if (c == 'r' || c == 'R') {
+                    gPbCursor = 1;
+                    gPbSimSec = 0.0f;
+                    gPbPaused = false;
+                    gPbLastTickMs = nowMs;
+                    gPbNeedsRedraw = true;
+                } else if (c == 'o' || c == 'O') {
+                    gPbUseOpt = !gPbUseOpt;
+                    gPbNeedsRedraw = true;
+                } else if (c == 'l' || c == 'L') {
+                    gPbLoopClosure = !gPbLoopClosure;
+                    gPbUseOpt = true;
+                    recomputePlaybackOptimized();
+                    gPbLastTickMs = nowMs;
+                } else if (c == 'm' || c == 'M') {
+                    gPbMode = (gPbMode == Tracker::Mode::PDR)
+                                  ? Tracker::Mode::INS
+                                  : Tracker::Mode::PDR;
+                    gPbUseOpt = true;
+                    recomputePlaybackOptimized();
+                    gPbLastTickMs = nowMs;
+                } else if (c == 'f' || c == 'F') {
+                    gPbSpeedMul = (gPbSpeedMul == 1) ? 2 : ((gPbSpeedMul == 2) ? 4 : 1);
+                    gPbNeedsRedraw = true;
                 }
             }
+            if (appState != AppState::PLAYBACK) break;
+        }
+
+        // Advance playback cursor based on real recording timestamps
+        if (!gPbPaused && gPbCursor < active.count) {
+            float dtWall = (float)(nowMs - gPbLastTickMs) * 0.001f;
+            if (dtWall > 0.25f) dtWall = 0.25f;
+            gPbLastTickMs = nowMs;
+            gPbSimSec += dtWall * (float)gPbSpeedMul;
+
+            while (gPbCursor < active.count && active.t[gPbCursor] <= gPbSimSec) {
+                gPbCursor++;
+            }
+            gPbNeedsRedraw = true;
+        } else {
+            gPbLastTickMs = nowMs;
+        }
+
+        if (gPbCursor > active.count) gPbCursor = active.count;
+        if (gPbCursor < 1) gPbCursor = 1;
+
+        if (gPbNeedsRedraw && (nowMs - gPbLastDrawMs >= PB_DRAW_INTERVAL_MS || gPbPaused || gPbCursor == active.count)) {
+            gPbLastDrawMs = nowMs;
+            gPbNeedsRedraw = false;
+
+            char tag[32];
+            if (gPbUseOpt) {
+                snprintf(tag, sizeof(tag), "%s:%s%s%s",
+                         "OPT",
+                         modeShortName(gPbMode),
+                         gPbLoopClosure ? "+L" : "",
+                         (gPbCursor >= active.count) ? " END" : (gPbPaused ? " ||" : ""));
+            } else {
+                snprintf(tag, sizeof(tag), "RAW%s",
+                         (gPbCursor >= active.count) ? " END" : (gPbPaused ? " ||" : ""));
+            }
+
+            float curSec = active.t[gPbCursor - 1];
+            Display::drawPlayback(active.x, active.y, active.z, active.count,
+                                  gPbCursor, gYaw, gPitch, active.bounds,
+                                  curSec, active.totalDuration, tag,
+                                  active.totalDistance, active.stepCount);
         }
         break;
     }

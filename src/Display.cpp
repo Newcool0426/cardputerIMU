@@ -1,21 +1,38 @@
 #include "Display.h"
 #include <M5Cardputer.h>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 
-static constexpr int SCREEN_W = 240;
-static constexpr int SCREEN_H = 135;
-static constexpr int VIEW_TOP = 4;
-static constexpr int VIEW_BOT = 106;
-static constexpr int VIEW_CX = 120;
-static constexpr int VIEW_CY = (VIEW_TOP + VIEW_BOT) / 2;
-static constexpr int STATUS_Y = 106;
-static constexpr int MAX_DRAW_LINES = 500;
+namespace {
+constexpr int SCREEN_W = 240;
+constexpr int SCREEN_H = 135;
+constexpr int VIEW_TOP = 2;
+constexpr int VIEW_BOT = 104;
+constexpr int VIEW_CX = 120;
+constexpr int VIEW_CY = (VIEW_TOP + VIEW_BOT) / 2;
+constexpr int STATUS_Y = 105;
+constexpr int MAX_DRAW_LINES = 450;
 
-static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+M5Canvas* gCanvas = nullptr;
+bool gSpriteReady = false;
+
+inline LovyanGFX* getTarget() {
+    if (gSpriteReady && gCanvas) return gCanvas;
+    return &M5Cardputer.Display;
+}
+
+inline void flushTarget() {
+    if (gSpriteReady && gCanvas) {
+        gCanvas->pushSprite(0, 0);
+    }
+}
+
+uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
 }
 
-static uint16_t heatColor(float t) {
+uint16_t heatColor(float t) {
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
     if (t < 0.5f) {
@@ -28,56 +45,97 @@ static uint16_t heatColor(float t) {
     }
 }
 
-static void project(float wx, float wy, float wz, float yaw, float pitch,
+// Precomputed Z-up 3D projection parameters
+struct ProjParams {
+    float cy, sy, cp, sp;
+    ProjParams(float yaw, float pitch)
+        : cy(cosf(yaw)), sy(sinf(yaw)), cp(cosf(pitch)), sp(sinf(pitch)) {}
+};
+
+// World Z = Up, XY = horizontal ground plane.
+// yaw rotates around World Z; pitch is camera elevation above XY plane (0=side, pi/2=top-down).
+inline void project(float wx, float wy, float wz, const ProjParams& p,
                     float& sx, float& sy) {
-    float cy = cosf(yaw), sy_ = sinf(yaw);
-    float cp = cosf(pitch), sp = sinf(pitch);
-    float rx = wx * cy + wz * sy_;
-    float ry = wy;
-    float rz = -wx * sy_ + wz * cy;
-    float tx = rx;
-    float ty = ry * cp - rz * sp;
-    sx = tx;
-    sy = -ty;
+    float rx = wx * p.cy - wy * p.sy;
+    float ry = wx * p.sy + wy * p.cy;
+    sx = rx;
+    sy = -(wz * p.cp + ry * p.sp);
 }
 
-static void fitScale(const float* xs, const float* ys, const float* zs, int count,
-                     float yaw, float pitch, float& scale, float& ox, float& oy) {
-    if (count < 2) { scale = 1.0f; ox = VIEW_CX; oy = VIEW_CY; return; }
-    float mnX = 1e10f, mxX = -1e10f, mnY = 1e10f, mxY = -1e10f;
-    for (int i = 0; i < count; i++) {
-        float sx, sy;
-        project(xs[i], ys[i], zs[i], yaw, pitch, sx, sy);
-        if (sx < mnX) mnX = sx; if (sx > mxX) mxX = sx;
-        if (sy < mnY) mnY = sy; if (sy > mxY) mxY = sy;
+void fitScale(const float* xs, const float* ys, const float* zs, int count,
+              const ProjParams& p, float& scale, float& ox, float& oy) {
+    if (count < 2) {
+        scale = 20.0f;
+        ox = (float)VIEW_CX;
+        oy = (float)VIEW_CY;
+        return;
     }
-    float rX = mxX - mnX; if (rX < 0.01f) rX = 0.01f;
-    float rY = mxY - mnY; if (rY < 0.01f) rY = 0.01f;
-    float avW = (float)(SCREEN_W - 24);
-    float avH = (float)(VIEW_BOT - VIEW_TOP - 6);
-    float sX = avW / rX, sY = avH / rY;
+
+    // Subsample when count is large to keep fitScale fast
+    int step = (count > 600) ? (count / 600) : 1;
+    float mnX = 1e10f, mxX = -1e10f, mnY = 1e10f, mxY = -1e10f;
+    for (int i = 0; i < count; i += step) {
+        float sx, sy;
+        project(xs[i], ys[i], zs[i], p, sx, sy);
+        if (sx < mnX) mnX = sx;
+        if (sx > mxX) mxX = sx;
+        if (sy < mnY) mnY = sy;
+        if (sy > mxY) mxY = sy;
+    }
+    // Always include last point
+    {
+        float sx, sy;
+        project(xs[count - 1], ys[count - 1], zs[count - 1], p, sx, sy);
+        if (sx < mnX) mnX = sx;
+        if (sx > mxX) mxX = sx;
+        if (sy < mnY) mnY = sy;
+        if (sy > mxY) mxY = sy;
+    }
+
+    float rX = mxX - mnX;
+    if (rX < 0.10f) rX = 0.10f;
+    float rY = mxY - mnY;
+    if (rY < 0.10f) rY = 0.10f;
+
+    float avW = (float)(SCREEN_W - 28);
+    float avH = (float)(VIEW_BOT - VIEW_TOP - 14);
+    float sX = avW / rX;
+    float sY = avH / rY;
     scale = (sX < sY) ? sX : sY;
-    if (scale > 80.0f) scale = 80.0f;
-    ox = VIEW_CX - (mnX + mxX) * 0.5f * scale;
-    oy = VIEW_CY + (mnY + mxY) * 0.5f * scale;
+    if (scale > 120.0f) scale = 120.0f;
+
+    // Exact screen centering: ((mn+mx)/2)*scale + offset == VIEW_C
+    ox = (float)VIEW_CX - (mnX + mxX) * 0.5f * scale;
+    oy = (float)VIEW_CY - (mnY + mxY) * 0.5f * scale;
 }
 
-static void drawAxisFrame(float yaw, float pitch, float scale, float ox, float oy,
-                          const float range[6]) {
-    auto& d = M5Cardputer.Display;
+float niceStep(float range) {
+    if (range < 0.05f) return 0.0f;
+    float mag = powf(10.0f, floorf(log10f(range)));
+    float res = range / mag;
+    if (res < 1.5f) return 0.2f * mag;
+    if (res < 3.5f) return 0.5f * mag;
+    if (res < 7.5f) return 1.0f * mag;
+    return 2.0f * mag;
+}
 
+void drawAxisFrame(LovyanGFX* d, const ProjParams& p, float scale, float ox, float oy,
+                   const float range[6]) {
     float mnX = range[0], mxX = range[1];
     float mnY = range[2], mxY = range[3];
     float mnZ = range[4], mxZ = range[5];
 
-    float rX = mxX - mnX; if (rX < 0.001f) rX = 0.001f;
-    float rY = mxY - mnY; if (rY < 0.001f) rY = 0.001f;
-    float rZ = mxZ - mnZ; if (rZ < 0.001f) rZ = 0.001f;
-    if (scale < 0.5f) return;
+    float rX = mxX - mnX;
+    float rY = mxY - mnY;
+    float rZ = mxZ - mnZ;
+    if (rX < 0.05f) { mxX = mnX + 0.05f; rX = 0.05f; }
+    if (rY < 0.05f) { mxY = mnY + 0.05f; rY = 0.05f; }
+    if (rZ < 0.05f) { mxZ = mnZ + 0.05f; rZ = 0.05f; }
+    if (scale < 0.1f) return;
 
     auto axProj = [&](float x, float y, float z, int& sx, int& sy) {
         float px, py;
-        project(x, y, z, yaw, pitch, px, py);
+        project(x, y, z, p, px, py);
         sx = (int)(px * scale + ox);
         sy = (int)(py * scale + oy);
     };
@@ -88,279 +146,365 @@ static void drawAxisFrame(float yaw, float pitch, float scale, float ox, float o
     axProj(mnX, mxY, mnZ, yX, yY);
     axProj(mnX, mnY, mxZ, zX, zY);
 
-    float aXx = (float)(xX - oX), aXy = (float)(xY - oY);
-    float aYx = (float)(yX - oX), aYy = (float)(yY - oY);
-    float aZx = (float)(zX - oX), aZy = (float)(zY - oY);
-
-    float lX = aXx*aXx + aXy*aXy;
-    float lY = aYx*aYx + aYy*aYy;
-    float lZ = aZx*aZx + aZy*aZy;
-    if (lX < 9.0f && lY < 9.0f && lZ < 9.0f) return;
-
-    auto niceStep = [](float range) -> float {
-        if (range < 0.001f) return 0.0f;
-        float mag = powf(10.0f, floorf(log10f(range)));
-        float res = range / mag;
-        if (res < 1.5f) return 0.2f * mag;
-        if (res < 3.5f) return 0.5f * mag;
-        if (res < 7.5f) return 1.0f * mag;
-        return 2.0f * mag;
-    };
-
     float sX = niceStep(rX);
     float sY = niceStep(rY);
-    float sZ = niceStep(rZ);
 
-    uint16_t gridCol = rgb565(50, 50, 50);
+    // Subtle horizontal XY floor grid at z = mnZ
+    uint16_t gridCol = rgb565(42, 42, 48);
     if (sX > 0.0f && sY > 0.0f) {
         int g1x, g1y, g2x, g2y;
-        for (float v = sX; v < rX - sX * 0.4f; v += sX) {
+        int lines = 0;
+        for (float v = sX; v < rX - sX * 0.35f && lines < 12; v += sX, lines++) {
             axProj(mnX + v, mnY, mnZ, g1x, g1y);
             axProj(mnX + v, mxY, mnZ, g2x, g2y);
-            d.drawLine(g1x, g1y, g2x, g2y, gridCol);
+            d->drawLine(g1x, g1y, g2x, g2y, gridCol);
         }
-        for (float v = sY; v < rY - sY * 0.4f; v += sY) {
+        lines = 0;
+        for (float v = sY; v < rY - sY * 0.35f && lines < 12; v += sY, lines++) {
             axProj(mnX, mnY + v, mnZ, g1x, g1y);
             axProj(mxX, mnY + v, mnZ, g2x, g2y);
-            d.drawLine(g1x, g1y, g2x, g2y, gridCol);
+            d->drawLine(g1x, g1y, g2x, g2y, gridCol);
         }
+        // Floor outer edges
+        int cX, cY;
+        axProj(mxX, mxY, mnZ, cX, cY);
+        d->drawLine(xX, xY, cX, cY, gridCol);
+        d->drawLine(yX, yY, cX, cY, gridCol);
     }
 
-    auto perp = [](float dx, float dy, float& nx, float& ny) {
-        float len = sqrtf(dx*dx + dy*dy);
-        if (len < 0.5f) { nx = 0.0f; ny = -1.0f; return; }
-        nx = -dy / len;
-        ny = dx / len;
-    };
+    // Main RGB axes
+    d->drawLine(oX, oY, xX, xY, TFT_RED);
+    d->drawLine(oX, oY, yX, yY, TFT_GREEN);
+    d->drawLine(oX, oY, zX, zY, TFT_BLUE);
 
-    float pXx, pXy, pYx, pYy, pZx, pZy;
-    perp(aXx, aXy, pXx, pXy);
-    perp(aYx, aYy, pYx, pYy);
-    perp(aZx, aZy, pZx, pZy);
-
-    d.drawLine(oX, oY, xX, xY, TFT_RED);
-    d.drawLine(oX, oY, yX, yY, TFT_GREEN);
-    d.drawLine(oX, oY, zX, zY, TFT_BLUE);
-
-    uint16_t labCol = rgb565(180, 180, 180);
-    const int tw = 3;
-
-    if (sX > 0.0f) {
-        for (float v = mnX + sX; v < mxX - sX * 0.4f; v += sX) {
-            int tx, ty;
-            axProj(v, mnY, mnZ, tx, ty);
-            d.drawLine(tx - (int)(pXx * tw), ty - (int)(pXy * tw),
-                       tx + (int)(pXx * tw), ty + (int)(pXy * tw), TFT_RED);
-            int lx = tx + (int)(pXx * (tw + 2));
-            int ly = ty + (int)(pXy * (tw + 2)) - 4;
-            if (lx >= 0 && lx < SCREEN_W - 30 && ly >= VIEW_TOP && ly < STATUS_Y - 8) {
-                d.setTextColor(labCol, TFT_BLACK);
-                d.setCursor(lx, ly);
-                d.printf("%.1f", v);
-            }
-        }
+    // Axis labels + range span (meters)
+    d->setTextSize(1);
+    if (xX >= 0 && xX < SCREEN_W - 12 && xY >= VIEW_TOP && xY < VIEW_BOT - 8) {
+        d->setTextColor(TFT_RED);
+        d->setCursor(xX + 2, xY - 4);
+        d->print("X");
+    }
+    if (yX >= 0 && yX < SCREEN_W - 12 && yY >= VIEW_TOP && yY < VIEW_BOT - 8) {
+        d->setTextColor(TFT_GREEN);
+        d->setCursor(yX + 2, yY - 4);
+        d->print("Y");
+    }
+    if (zX >= 0 && zX < SCREEN_W - 12 && zY >= VIEW_TOP && zY < VIEW_BOT - 8) {
+        d->setTextColor(TFT_BLUE);
+        d->setCursor(zX + 2, zY - 4);
+        d->print("Z");
     }
 
-    if (sY > 0.0f) {
-        for (float v = mnY + sY; v < mxY - sY * 0.4f; v += sY) {
-            int tx, ty;
-            axProj(mnX, v, mnZ, tx, ty);
-            d.drawLine(tx - (int)(pYx * tw), ty - (int)(pYy * tw),
-                       tx + (int)(pYx * tw), ty + (int)(pYy * tw), TFT_GREEN);
-            int lx = tx + (int)(pYx * (tw + 2));
-            int ly = ty + (int)(pYy * (tw + 2)) - 4;
-            if (lx >= 0 && lx < SCREEN_W - 30 && ly >= VIEW_TOP && ly < STATUS_Y - 8) {
-                d.setTextColor(labCol, TFT_BLACK);
-                d.setCursor(lx, ly);
-                d.printf("%.1f", v);
-            }
-        }
+    // Show grid scale legend in top-right corner
+    float gridRef = (sX >= sY) ? sX : sY;
+    if (gridRef > 0.0f) {
+        d->setTextColor(rgb565(130, 130, 140));
+        d->setCursor(SCREEN_W - 58, VIEW_TOP + 1);
+        d->printf("g:%.1fm", gridRef);
     }
-
-    if (sZ > 0.0f) {
-        for (float v = mnZ + sZ; v < mxZ - sZ * 0.4f; v += sZ) {
-            int tx, ty;
-            axProj(mnX, mnY, v, tx, ty);
-            d.drawLine(tx - (int)(pZx * tw), ty - (int)(pZy * tw),
-                       tx + (int)(pZx * tw), ty + (int)(pZy * tw), TFT_BLUE);
-            int lx = tx + (int)(pZx * (tw + 2));
-            int ly = ty + (int)(pZy * (tw + 2)) - 4;
-            if (lx >= 0 && lx < SCREEN_W - 30 && ly >= VIEW_TOP && ly < STATUS_Y - 8) {
-                d.setTextColor(labCol, TFT_BLACK);
-                d.setCursor(lx, ly);
-                d.printf("%.1f", v);
-            }
-        }
-    }
-
-    d.setTextColor(TFT_RED, TFT_BLACK);
-    d.setCursor(xX + 3, xY - 5);
-    d.print("X");
-    d.setTextColor(TFT_GREEN, TFT_BLACK);
-    d.setCursor(yX + 3, yY - 5);
-    d.print("Y");
-    d.setTextColor(TFT_BLUE, TFT_BLACK);
-    d.setCursor(zX + 3, zY - 5);
-    d.print("Z");
 }
+
+void drawTrajectory3D(const float* xs, const float* ys, const float* zs, int count,
+                      int currentIdx, float yaw, float pitch, const float range[6],
+                      const char* line1Left, const char* line1Right, const char* line2) {
+    LovyanGFX* d = getTarget();
+    if (!gSpriteReady) d->startWrite();
+
+    d->fillScreen(TFT_BLACK);
+    d->setClipRect(0, VIEW_TOP, SCREEN_W, VIEW_BOT - VIEW_TOP);
+
+    if (count >= 2 && currentIdx >= 2) {
+        int endIdx = (currentIdx <= count) ? currentIdx : count;
+        ProjParams proj(yaw, pitch);
+
+        float scale, ox, oy;
+        fitScale(xs, ys, zs, count, proj, scale, ox, oy);
+
+        drawAxisFrame(d, proj, scale, ox, oy, range);
+
+        // Color gradient along progress (cyan -> green -> yellow -> red) so patrol direction is clear
+        int totalSegs = endIdx - 1;
+        int step = (totalSegs > MAX_DRAW_LINES) ? (totalSegs / MAX_DRAW_LINES) : 1;
+
+        float s1x, s1y, s2x, s2y;
+        int prev = 0;
+        project(xs[0], ys[0], zs[0], proj, s1x, s1y);
+        int x1 = (int)(s1x * scale + ox);
+        int y1 = (int)(s1y * scale + oy);
+
+        // Start marker (green circle)
+        d->fillCircle(x1, y1, 3, TFT_GREEN);
+
+        for (int i = step; i < endIdx; i += step) {
+            project(xs[i], ys[i], zs[i], proj, s2x, s2y);
+            int x2 = (int)(s2x * scale + ox);
+            int y2 = (int)(s2y * scale + oy);
+            float t = (float)i / (float)(endIdx - 1);
+            d->drawLine(x1, y1, x2, y2, heatColor(t));
+            x1 = x2;
+            y1 = y2;
+            prev = i;
+        }
+        // Final segment to exact current point
+        if (prev < endIdx - 1) {
+            project(xs[endIdx - 1], ys[endIdx - 1], zs[endIdx - 1], proj, s2x, s2y);
+            int x2 = (int)(s2x * scale + ox);
+            int y2 = (int)(s2y * scale + oy);
+            d->drawLine(x1, y1, x2, y2, heatColor(1.0f));
+            x1 = x2;
+            y1 = y2;
+        }
+
+        // Current position marker (bright white dot with dark outline)
+        d->fillCircle(x1, y1, 3, TFT_WHITE);
+        d->drawCircle(x1, y1, 4, TFT_BLACK);
+    } else {
+        d->setTextSize(1);
+        d->setCursor(86, VIEW_CY - 4);
+        d->setTextColor(TFT_DARKGREY);
+        d->print("Waiting...");
+    }
+
+    d->clearClipRect();
+
+    // Status divider & 2-line telemetry footer
+    d->drawFastHLine(0, STATUS_Y - 1, SCREEN_W, rgb565(60, 60, 70));
+    d->setTextSize(1);
+
+    d->setCursor(4, STATUS_Y + 3);
+    d->setTextColor(TFT_CYAN);
+    d->print(line1Left ? line1Left : "");
+
+    if (line1Right && line1Right[0] != '\0') {
+        int rLen = (int)strlen(line1Right);
+        int rx = SCREEN_W - rLen * 6 - 4;
+        if (rx < 122) rx = 122;
+        d->setCursor(rx, STATUS_Y + 3);
+        d->setTextColor(TFT_ORANGE);
+        d->print(line1Right);
+    }
+
+    d->setCursor(4, STATUS_Y + 15);
+    d->setTextColor(TFT_YELLOW);
+    d->print(line2 ? line2 : "");
+
+    if (!gSpriteReady) d->endWrite();
+    flushTarget();
+}
+} // namespace
 
 void Display::begin() {
     M5Cardputer.Display.setRotation(1);
     M5Cardputer.Display.setTextSize(1);
+
+    if (!gCanvas) {
+        gCanvas = new M5Canvas(&M5Cardputer.Display);
+    }
+    if (gCanvas) {
+        gCanvas->setColorDepth(16);
+        gCanvas->setPsram(true);
+        gSpriteReady = (gCanvas->createSprite(SCREEN_W, SCREEN_H) != nullptr);
+        if (!gSpriteReady) {
+            gCanvas->setPsram(false);
+            gSpriteReady = (gCanvas->createSprite(SCREEN_W, SCREEN_H) != nullptr);
+        }
+        if (gSpriteReady) {
+            gCanvas->setTextSize(1);
+        }
+    }
     clear();
 }
 
 void Display::clear() {
-    M5Cardputer.Display.fillScreen(TFT_BLACK);
+    LovyanGFX* d = getTarget();
+    d->fillScreen(TFT_BLACK);
+    flushTarget();
 }
 
-void Display::drawIdle(bool imuOk, bool sdOk, int fileCount, float batteryV) {
-    M5Cardputer.Display.fillScreen(TFT_BLACK);
-    M5Cardputer.Display.setCursor(4, 10);
-    M5Cardputer.Display.setTextColor(TFT_CYAN);
-    M5Cardputer.Display.printf("Cardputer IMU Tracker");
+void Display::drawCalibrating(int percent, const char* msg) {
+    LovyanGFX* d = getTarget();
+    d->fillScreen(TFT_BLACK);
+    d->setTextSize(1);
+    d->setTextColor(TFT_CYAN);
+    d->setCursor(16, 22);
+    d->print("IMU Calibration");
 
-    M5Cardputer.Display.setCursor(4, 28);
-    M5Cardputer.Display.setTextColor(imuOk ? TFT_GREEN : TFT_RED);
-    M5Cardputer.Display.printf("IMU: %s", imuOk ? "OK" : "N/A");
-    M5Cardputer.Display.setCursor(4, 40);
-    M5Cardputer.Display.setTextColor(sdOk ? TFT_GREEN : TFT_RED);
-    M5Cardputer.Display.printf("SD:  %s (%d files)", sdOk ? "OK" : "N/A", fileCount);
-    M5Cardputer.Display.setCursor(4, 52);
-    M5Cardputer.Display.setTextColor(TFT_YELLOW);
-    M5Cardputer.Display.printf("Bat: %.2fV", batteryV);
+    d->setTextColor(TFT_YELLOW);
+    d->setCursor(16, 42);
+    d->print(msg ? msg : "Keep device STILL!");
 
-    M5Cardputer.Display.setCursor(4, 72);
-    M5Cardputer.Display.setTextColor(TFT_GREEN);
-    M5Cardputer.Display.printf("R: Record");
-    M5Cardputer.Display.setCursor(4, 84);
-    M5Cardputer.Display.printf("P: Playback");
-    M5Cardputer.Display.setCursor(4, 96);
-    M5Cardputer.Display.setTextColor(TFT_DARKGREY);
-    M5Cardputer.Display.printf("2/4/6/8: Rotate view");
+    int barX = 16, barY = 66, barW = 208, barH = 14;
+    d->drawRect(barX, barY, barW, barH, TFT_WHITE);
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    int fillW = ((barW - 4) * percent) / 100;
+    if (fillW > 0) {
+        d->fillRect(barX + 2, barY + 2, fillW, barH - 4, TFT_GREEN);
+    }
+
+    d->setTextColor(TFT_LIGHTGREY);
+    d->setCursor(16, 90);
+    d->printf("Progress: %d%%", percent);
+    flushTarget();
 }
 
-static void drawTrajectory3D(const float* xs, const float* ys, const float* zs, int count,
-                             int currentIdx, float yaw, float pitch, const float range[6],
-                             const char* line1, const char* line2) {
-    auto& d = M5Cardputer.Display;
-    d.startWrite();
+void Display::drawProcessing(const char* msg) {
+    LovyanGFX* d = getTarget();
+    d->fillScreen(TFT_BLACK);
+    d->setTextSize(1);
+    d->setTextColor(TFT_CYAN);
+    d->setCursor(16, 48);
+    d->print("Offline Optimization");
+    d->setTextColor(TFT_YELLOW);
+    d->setCursor(16, 68);
+    d->print(msg ? msg : "Computing trajectory...");
+    flushTarget();
+}
 
-    d.fillRect(0, VIEW_TOP, SCREEN_W, VIEW_BOT - VIEW_TOP, TFT_BLACK);
+void Display::drawIdle(bool imuOk, bool sdOk, int fileCount, float batteryV,
+                       const char* modeName, const char* lastSaved) {
+    LovyanGFX* d = getTarget();
+    d->fillScreen(TFT_BLACK);
+    d->setTextSize(1);
 
-    if (count >= 2) {
-        float scale, ox, oy;
-        fitScale(xs, ys, zs, count, yaw, pitch, scale, ox, oy);
+    d->setCursor(6, 6);
+    d->setTextColor(TFT_CYAN);
+    d->print("Cardputer IMU 3D Tracker v2");
+    d->drawFastHLine(0, 18, SCREEN_W, rgb565(50, 70, 90));
 
-        float mnX = xs[0], mxX = xs[0];
-        float mnY = ys[0], mxY = ys[0];
-        float mnZ = zs[0], mxZ = zs[0];
-        for (int i = 1; i < count; i++) {
-            if (xs[i] < mnX) mnX = xs[i];
-            if (xs[i] > mxX) mxX = xs[i];
-            if (ys[i] < mnY) mnY = ys[i];
-            if (ys[i] > mxY) mxY = ys[i];
-            if (zs[i] < mnZ) mnZ = zs[i];
-            if (zs[i] > mxZ) mxZ = zs[i];
-        }
-        float visRange[6] = {mnX, mxX, mnY, mxY, mnZ, mxZ};
-        drawAxisFrame(yaw, pitch, scale, ox, oy, visRange);
+    d->setCursor(6, 24);
+    d->setTextColor(imuOk ? TFT_GREEN : TFT_RED);
+    d->printf("IMU: %-4s", imuOk ? "OK" : "N/A");
+    d->setCursor(92, 24);
+    d->setTextColor(sdOk ? TFT_GREEN : TFT_RED);
+    d->printf("SD: %s (%d)", sdOk ? "OK" : "N/A", fileCount);
 
-        float minZ = range[4], maxZ = range[5];
-        if (minZ >= maxZ) { minZ = maxZ - 0.01f; }
+    d->setCursor(6, 38);
+    d->setTextColor(TFT_YELLOW);
+    d->printf("Bat: %.2fV", batteryV);
+    d->setCursor(92, 38);
+    d->setTextColor(TFT_MAGENTA);
+    d->printf("Mode: %s", modeName ? modeName : "PDR");
 
-        int endIdx = (currentIdx > 0 && currentIdx <= count) ? currentIdx : count;
-        int totalSegments = endIdx - 1;
-        int step = (totalSegments > MAX_DRAW_LINES) ? (totalSegments / MAX_DRAW_LINES) : 1;
-
-        for (int i = step; i < endIdx; i += step) {
-            int prev = i - step;
-            float s1x, s1y, s2x, s2y;
-            project(xs[prev], ys[prev], zs[prev], yaw, pitch, s1x, s1y);
-            project(xs[i], ys[i], zs[i], yaw, pitch, s2x, s2y);
-            int x1 = (int)(s1x * scale + ox);
-            int y1 = (int)(s1y * scale + oy);
-            int x2 = (int)(s2x * scale + ox);
-            int y2 = (int)(s2y * scale + oy);
-            float t = (zs[i] - minZ) / (maxZ - minZ);
-            d.drawLine(x1, y1, x2, y2, heatColor(t));
-        }
-
-        if (currentIdx > 0 && currentIdx <= count) {
-            float sx, sy;
-            project(xs[currentIdx-1], ys[currentIdx-1], zs[currentIdx-1], yaw, pitch, sx, sy);
-            int px = (int)(sx * scale + ox);
-            int py = (int)(sy * scale + oy);
-            d.fillCircle(px, py, 3, TFT_WHITE);
-        }
-    } else {
-        d.setCursor(4, VIEW_CY - 4);
-        d.setTextColor(TFT_DARKGREY);
-        d.printf("No data");
+    if (lastSaved && lastSaved[0] != '\0') {
+        d->setCursor(6, 52);
+        d->setTextColor(TFT_LIGHTGREY);
+        d->printf("Saved: %s", lastSaved);
     }
 
-    d.fillRect(0, STATUS_Y, SCREEN_W, SCREEN_H - STATUS_Y, TFT_BLACK);
-    d.setCursor(4, STATUS_Y + 2);
-    d.setTextColor(TFT_CYAN);
-    d.printf("%s", line1);
-    if (line2) {
-        d.setCursor(120, STATUS_Y + 2);
-        d.printf("%s", line2);
-    }
-    if (currentIdx > 0) {
-        d.setCursor(4, STATUS_Y + 11);
-        d.setTextColor(TFT_YELLOW);
-        d.printf("X:%.2f Y:%.2f Z:%.2f",
-                 xs[currentIdx-1], ys[currentIdx-1], zs[currentIdx-1]);
-    }
+    d->drawFastHLine(0, 66, SCREEN_W, rgb565(50, 50, 60));
 
-    d.endWrite();
+    d->setTextColor(TFT_GREEN);
+    d->setCursor(6, 73);
+    d->print("[R] Record   [P] Playback");
+    d->setTextColor(TFT_WHITE);
+    d->setCursor(6, 87);
+    d->print("[M] Mode     [C] Calibrate");
+    d->setTextColor(TFT_DARKGREY);
+    d->setCursor(6, 104);
+    d->print("View: Arrows/2468  [T] Top/3D");
+    d->setCursor(6, 118);
+    d->print("Play: [O]Opt [L]Loop [M]Mode");
+
+    flushTarget();
 }
 
 void Display::drawRecording(const float* xs, const float* ys, const float* zs, int count,
-                            int currentIdx, float yaw, float pitch,
-                            const float range[6], int totalSamples, const char* status) {
-    char buf1[32], buf2[32];
-    int sec = (totalSamples * 20) / 1000;
-    snprintf(buf1, sizeof(buf1), "REC %02d:%02d", sec / 60, sec % 60);
-    snprintf(buf2, sizeof(buf2), "%s", status ? status : "");
-    drawTrajectory3D(xs, ys, zs, count, currentIdx, yaw, pitch, range, buf1, buf2);
+                            float yaw, float pitch, const float range[6],
+                            int elapsedSec, const char* modeTag, const char* status,
+                            int steps, float distM) {
+    char l1L[36], l1R[24], l2[48];
+    snprintf(l1L, sizeof(l1L), "REC %02d:%02d [%s]",
+             elapsedSec / 60, elapsedSec % 60, modeTag ? modeTag : "PDR");
+    snprintf(l1R, sizeof(l1R), "%s", status ? status : "");
+
+    if (count > 0) {
+        if (steps > 0 || (modeTag && modeTag[0] == 'P')) {
+            snprintf(l2, sizeof(l2), "D:%.1fm St:%d (%.1f,%.1f,%.1f)",
+                     distM, steps, xs[count - 1], ys[count - 1], zs[count - 1]);
+        } else {
+            snprintf(l2, sizeof(l2), "X:%.2f Y:%.2f Z:%.2f D:%.1fm",
+                     xs[count - 1], ys[count - 1], zs[count - 1], distM);
+        }
+    } else {
+        snprintf(l2, sizeof(l2), "Initializing...");
+    }
+
+    drawTrajectory3D(xs, ys, zs, count, count, yaw, pitch, range, l1L, l1R, l2);
 }
 
 void Display::drawPlayback(const float* xs, const float* ys, const float* zs, int count,
-                           int currentIdx, float yaw, float pitch,
-                           const float range[6], int frame, int total, const char* status) {
-    char buf1[32], buf2[32];
-    int sec = (frame * 20) / 1000;
-    int totalSec = (total * 20) / 1000;
-    snprintf(buf1, sizeof(buf1), "PLAY %02d:%02d/%02d:%02d",
-             sec / 60, sec % 60, totalSec / 60, totalSec % 60);
-    snprintf(buf2, sizeof(buf2), "%s", status ? status : "");
-    drawTrajectory3D(xs, ys, zs, count, currentIdx, yaw, pitch, range, buf1, buf2);
+                           int currentIdx, float yaw, float pitch, const float range[6],
+                           float curSec, float totalSec, const char* tag,
+                           float distM, int steps) {
+    char l1L[36], l1R[28], l2[48];
+    int cs = (int)curSec;
+    int ts = (int)totalSec;
+    snprintf(l1L, sizeof(l1L), "PL %02d:%02d/%02d:%02d",
+             cs / 60, cs % 60, ts / 60, ts % 60);
+    snprintf(l1R, sizeof(l1R), "%s", tag ? tag : "");
+
+    int idx = (currentIdx > 0 && currentIdx <= count) ? (currentIdx - 1) : (count - 1);
+    if (idx >= 0) {
+        if (steps > 0) {
+            snprintf(l2, sizeof(l2), "D:%.1fm St:%d (%.1f,%.1f,%.1f)",
+                     distM, steps, xs[idx], ys[idx], zs[idx]);
+        } else {
+            snprintf(l2, sizeof(l2), "X:%.2f Y:%.2f Z:%.2f D:%.1fm",
+                     xs[idx], ys[idx], zs[idx], distM);
+        }
+    } else {
+        snprintf(l2, sizeof(l2), "Empty recording");
+    }
+
+    drawTrajectory3D(xs, ys, zs, count, currentIdx, yaw, pitch, range, l1L, l1R, l2);
 }
 
 void Display::drawFileList(const char* const* names, int count, int selection) {
-    auto& d = M5Cardputer.Display;
-    d.fillScreen(TFT_BLACK);
-    d.setCursor(4, 4);
-    d.setTextColor(TFT_CYAN);
-    d.printf("Select file [P:back]");
-    for (int i = 0; i < count && i < 8; i++) {
-        d.setCursor(4, 18 + i * 14);
+    LovyanGFX* d = getTarget();
+    d->fillScreen(TFT_BLACK);
+    d->setTextSize(1);
+    d->setCursor(6, 5);
+    d->setTextColor(TFT_CYAN);
+    d->printf("Recordings (%d) [Enter:Play P:Back]", count);
+    d->drawFastHLine(0, 16, SCREEN_W, rgb565(50, 70, 90));
+
+    constexpr int VISIBLE_ROWS = 7;
+    int startRow = 0;
+    if (selection >= VISIBLE_ROWS) {
+        startRow = selection - VISIBLE_ROWS + 1;
+    }
+
+    for (int row = 0; row < VISIBLE_ROWS && (startRow + row) < count; row++) {
+        int i = startRow + row;
+        int y = 22 + row * 15;
         if (i == selection) {
-            d.setTextColor(TFT_BLACK, TFT_WHITE);
-            d.printf("> %s <", names[i]);
+            d->fillRect(2, y - 2, SCREEN_W - 4, 13, TFT_WHITE);
+            d->setTextColor(TFT_BLACK);
+            d->setCursor(6, y);
+            d->printf("> %s", names[i]);
         } else {
-            d.setTextColor(TFT_WHITE);
-            d.printf(" %s", names[i]);
+            d->setTextColor(TFT_WHITE);
+            d->setCursor(6, y);
+            d->printf("  %s", names[i]);
         }
     }
+
+    if (count == 0) {
+        d->setTextColor(TFT_DARKGREY);
+        d->setCursor(6, 40);
+        d->print("No .BIN files found on SD");
+    }
+
+    flushTarget();
 }
 
 void Display::drawError(const char* msg) {
-    auto& d = M5Cardputer.Display;
-    d.fillScreen(TFT_RED);
-    d.setCursor(4, VIEW_CY - 4);
-    d.setTextColor(TFT_WHITE);
-    d.printf("ERROR: %s", msg);
+    LovyanGFX* d = getTarget();
+    d->fillScreen(TFT_RED);
+    d->setTextSize(1);
+    d->setCursor(10, VIEW_CY - 4);
+    d->setTextColor(TFT_WHITE);
+    d->printf("ERROR: %s", msg ? msg : "Unknown");
+    flushTarget();
 }
