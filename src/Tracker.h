@@ -18,7 +18,7 @@ public:
         float q0, q1, q2, q3;
     };
 
-    static constexpr int MAX_HISTORY = 4000;
+    static constexpr int MAX_HISTORY = 2000;
 
     Tracker();
     void begin();

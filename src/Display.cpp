@@ -294,20 +294,20 @@ void drawTrajectory3D(const float* xs, const float* ys, const float* zs, int cou
 } // namespace
 
 void Display::begin() {
-    M5Cardputer.Display.setRotation(1);
+    // M5GFX v0.3+ defaults Cardputer/Cardputer-Adv to landscape (rotation 0 => 240x135).
+    // Only rotate if the display booted in portrait (older M5GFX v0.2 behavior).
+    if (M5Cardputer.Display.width() < M5Cardputer.Display.height()) {
+        M5Cardputer.Display.setRotation(1);
+    }
     M5Cardputer.Display.setTextSize(1);
 
     if (!gCanvas) {
         gCanvas = new M5Canvas(&M5Cardputer.Display);
     }
     if (gCanvas) {
-        gCanvas->setColorDepth(16);
-        gCanvas->setPsram(true);
+        gCanvas->setColorDepth(8); // 32.4KB vs 64.8KB: saves SRAM & 2x faster SPI push
+        gCanvas->setPsram(false);
         gSpriteReady = (gCanvas->createSprite(SCREEN_W, SCREEN_H) != nullptr);
-        if (!gSpriteReady) {
-            gCanvas->setPsram(false);
-            gSpriteReady = (gCanvas->createSprite(SCREEN_W, SCREEN_H) != nullptr);
-        }
         if (gSpriteReady) {
             gCanvas->setTextSize(1);
         }
@@ -389,7 +389,7 @@ void Display::drawIdle(bool imuOk, bool sdOk, int fileCount, float batteryV,
     if (lastSaved && lastSaved[0] != '\0') {
         d->setCursor(6, 52);
         d->setTextColor(TFT_LIGHTGREY);
-        d->printf("Saved: %s", lastSaved);
+        d->printf("%s", lastSaved);
     }
 
     d->drawFastHLine(0, 66, SCREEN_W, rgb565(50, 50, 60));
