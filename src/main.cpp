@@ -592,6 +592,12 @@ void loop() {
                     runCalibration(true);
                     gIdleNeedsRedraw = true;
                     break;
+                } else if (c == 's' || c == 'S') {
+                    sdReady = recorder.begin(M5.getPin(m5::sd_spi_cs));
+                    refreshFileList();
+                    setStatusNote(sdReady ? "SD Mounted OK" : "SD Failed (FAT32?)");
+                    gIdleNeedsRedraw = true;
+                    break;
                 }
             }
         }

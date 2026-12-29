@@ -3,15 +3,69 @@
 #include <M5Cardputer.h>
 #include <cstring>
 
+namespace {
+// Dedicated HSPI (SPI3_HOST on ESP32-S3) avoids colliding with M5GFX Display SPI2_HOST
+SPIClass gSdSpi(HSPI);
+constexpr int CARDPUTER_SD_SCLK = 40;
+constexpr int CARDPUTER_SD_MISO = 39;
+constexpr int CARDPUTER_SD_MOSI = 14;
+constexpr int CARDPUTER_SD_CS   = 12;
+} // namespace
+
 Recorder::Recorder() {}
 
 bool Recorder::begin(int csPin) {
-    SPI.begin(M5.getPin(m5::sd_spi_sclk),
-              M5.getPin(m5::sd_spi_miso),
-              M5.getPin(m5::sd_spi_mosi),
-              csPin);
-    if (!SD.begin(csPin, SPI, 25000000)) return false;
-    return true;
+    int sclk = M5.getPin(m5::sd_spi_sclk);
+    int miso = M5.getPin(m5::sd_spi_miso);
+    int mosi = M5.getPin(m5::sd_spi_mosi);
+    int cs   = (csPin >= 0) ? csPin : M5.getPin(m5::sd_spi_cs);
+
+    if (sclk < 0) sclk = CARDPUTER_SD_SCLK;
+    if (miso < 0) miso = CARDPUTER_SD_MISO;
+    if (mosi < 0) mosi = CARDPUTER_SD_MOSI;
+    if (cs   < 0) cs   = CARDPUTER_SD_CS;
+
+    Serial.printf("[SD] Mounting pins SCK=%d MISO=%d MOSI=%d CS=%d\n", sclk, miso, mosi, cs);
+
+    pinMode(cs, OUTPUT);
+    digitalWrite(cs, HIGH);
+    delay(20);
+
+    static constexpr uint32_t FREQS[] = {10000000, 4000000, 1000000};
+
+    // Pass 1: dedicated HSPI bus (clean separation from LCD SPI)
+    gSdSpi.end();
+    gSdSpi.begin(sclk, miso, mosi, cs);
+    for (uint32_t freq : FREQS) {
+        SD.end();
+        delay(10);
+        if (SD.begin(cs, gSdSpi, freq) && SD.cardType() != CARD_NONE) {
+            Serial.printf("[SD] Mounted on HSPI @ %lu Hz (type=%u, %llu MB)\n",
+                          (unsigned long)freq,
+                          (unsigned)SD.cardType(),
+                          (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)));
+            return true;
+        }
+    }
+
+    // Pass 2: fallback to default SPI bus
+    SD.end();
+    gSdSpi.end();
+    SPI.begin(sclk, miso, mosi, cs);
+    for (uint32_t freq : FREQS) {
+        SD.end();
+        delay(10);
+        if (SD.begin(cs, SPI, freq) && SD.cardType() != CARD_NONE) {
+            Serial.printf("[SD] Mounted on SPI @ %lu Hz (type=%u, %llu MB)\n",
+                          (unsigned long)freq,
+                          (unsigned)SD.cardType(),
+                          (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)));
+            return true;
+        }
+    }
+
+    Serial.println("[SD] Mount failed on HSPI & SPI (check FAT32 format & seating)");
+    return false;
 }
 
 void Recorder::end() {

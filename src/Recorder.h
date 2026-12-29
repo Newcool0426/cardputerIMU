@@ -49,7 +49,7 @@ public:
     };
 
     Recorder();
-    bool begin(int csPin);
+    bool begin(int csPin = -1);
     void end();
 
     bool startRecording(uint8_t mode, uint16_t sampleRate, float gRef,
