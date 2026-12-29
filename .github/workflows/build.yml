@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -29,3 +32,15 @@ jobs:
           name: cardputer-imu-firmware
           path: .pio/build/*/cardputerIMU.bin
           compression-level: 0
+      - name: Publish latest release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          f=$(ls .pio/build/*/cardputerIMU.bin | head -1)
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "$f" --clobber
+            gh release edit latest --notes "Auto-built from commit ${{ github.sha }}"
+          else
+            gh release create latest "$f" --title "Latest Firmware" --target "${{ github.sha }}" --notes "Auto-built from commit ${{ github.sha }}"
+          fi
